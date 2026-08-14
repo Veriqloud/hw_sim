@@ -1,5 +1,16 @@
 # Hardware Simulator
 
+> **Vendored copy.** This is `Veriqloud/hw_sim`, brought into this repository so
+> the simulator can be changed alongside the node. It keeps its own cargo
+> workspace and is excluded from the top-level one, so it stays a self-contained
+> project that can be diffed against upstream. `node` depends on `sim_lib` by
+> path; `kiwi_hw_control/config/gen_config` still takes the `configs` crate from
+> the public upstream repo, which is deliberate — that build must stay free of
+> private dependencies.
+>
+> Changes made here that are not yet upstream:
+> - decoy click rates follow the per-pulse intensity (`P(mu1 | click)` posterior)
+
 This project contains a simulator of the VeriQloud QKD hardware, along with a controller to manage it for test purposes.
 The simulator mimics a quantum key distribution protocol between Alice (the source) and Bob (the detector). In this simulator, no communication is used to have the expected correlation but instead a preshared seed. This simulator is not intended to be used in any production environment, and only used for test and debug purposes.
 

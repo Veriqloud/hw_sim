@@ -45,10 +45,42 @@ impl Simulator {
     ///
     /// Returns None when decoy mode is disabled.
     fn decoy_effective_eta(&self) -> Option<f64> {
-        self.decoy_states.as_ref().map(|ds| {
-            ds.p1 * (1.0 - (-ds.mu1 * self.eta).exp())
-                + (1.0 - ds.p1) * (1.0 - (-ds.mu2 * self.eta).exp())
-        })
+        self.decoy_states
+            .as_ref()
+            .map(|ds| Self::click_rates(ds, self.eta).2)
+    }
+
+    /// Per-intensity click probabilities and their prior-weighted average.
+    ///
+    /// `eta` is the transmission: the probability that a single photon produces
+    /// a click. A coherent pulse of mean photon number µ therefore clicks with
+    /// probability `R = 1 − e^{−µ·η}`.
+    ///
+    /// Returns `(R1, R2, p1·R1 + p2·R2)`.
+    fn click_rates(ds: &DecoyStatesConfig, eta: f64) -> (f64, f64, f64) {
+        let r1 = 1.0 - (-ds.mu1 * eta).exp();
+        let r2 = 1.0 - (-ds.mu2 * eta).exp();
+        (r1, r2, ds.p1 * r1 + (1.0 - ds.p1) * r2)
+    }
+
+    /// Probability that a *detected* event was sent at intensity µ1.
+    ///
+    /// A batch is generated in click space — every event in it is a detection —
+    /// so labelling each click with the prior `p1` would give µ1 and µ2 the same
+    /// count rate. The decoy bound needs the rates to differ, so the label is
+    /// drawn from the posterior given a click:
+    ///
+    /// P(µ1 | click) = p1·R1 / (p1·R1 + p2·R2)
+    ///
+    /// This leaves the aggregate rate (and hence `decoy_effective_eta`, which is
+    /// the denominator) untouched while making nZ1:nZ2 track p1·R1 : p2·R2.
+    fn decoy_p1_given_click(ds: &DecoyStatesConfig, eta: f64) -> f64 {
+        let (r1, _, p_avg) = Self::click_rates(ds, eta);
+        if p_avg > 0.0 {
+            (ds.p1 * r1 / p_avg).clamp(0.0, 1.0)
+        } else {
+            ds.p1
+        }
     }
 
     pub fn start_attack(&mut self) {
@@ -131,10 +163,12 @@ impl Simulator {
         self.rng.fill(&mut qber_rand);
 
         let mut decoy_rand = [0u16; BATCH];
-        // P(choose mu1) threshold scaled to u16::MAX — Some only when decoy mode is active.
+        // P(µ1 | click) threshold scaled to u16::MAX — Some only when decoy mode is active.
+        // This is the posterior, not the prior p1: see `decoy_p1_given_click`.
+        let eta = self.eta;
         let p1_threshold: Option<u16> = self.decoy_states.as_ref().map(|ds| {
             self.rng.fill(&mut decoy_rand);
-            (ds.p1 * u16::MAX as f64) as u16
+            (Self::decoy_p1_given_click(ds, eta) * u16::MAX as f64) as u16
         });
 
         let mut alice_state_index = [0u8; BATCH];
@@ -286,7 +320,46 @@ impl Simulator {
 #[cfg(test)]
 mod tests {
     use crate::simulation::builder::SimulatorBuilder;
-    use configs::backend::QberConfig;
+    use crate::simulation::Simulator;
+    use configs::backend::{DecoyStatesConfig, QberConfig};
+
+    /// A click is far more likely to have come from the brighter intensity, so the
+    /// per-click µ1 share must be the posterior p1·R1/(p1·R1+p2·R2), not the prior p1.
+    #[test]
+    fn decoy_click_attribution_uses_posterior_not_prior() {
+        let ds = DecoyStatesConfig {
+            mu1: 0.5,
+            mu2: 0.1,
+            p1: 0.7,
+        };
+        let eta = 0.002;
+
+        let (r1, r2, p_avg) = Simulator::click_rates(&ds, eta);
+        assert!(r1 > r2, "brighter intensity must click more often");
+        assert!((p_avg - (ds.p1 * r1 + (1.0 - ds.p1) * r2)).abs() < 1e-15);
+
+        let posterior = Simulator::decoy_p1_given_click(&ds, eta);
+        assert!(
+            posterior > ds.p1,
+            "posterior {posterior} must exceed prior {} once µ2 clicks less",
+            ds.p1
+        );
+        assert!((posterior - ds.p1 * r1 / p_avg).abs() < 1e-12);
+    }
+
+    /// With equal intensities the two are indistinguishable, so the posterior
+    /// collapses back onto the prior.
+    #[test]
+    fn decoy_click_attribution_collapses_to_prior_for_equal_intensities() {
+        let ds = DecoyStatesConfig {
+            mu1: 0.3,
+            mu2: 0.3,
+            p1: 0.7,
+        };
+
+        let posterior = Simulator::decoy_p1_given_click(&ds, 0.01);
+        assert!((posterior - ds.p1).abs() < 1e-12);
+    }
 
     #[test]
     fn test_under_attack_qber() {
@@ -325,5 +398,52 @@ mod tests {
         assert!(sim.is_under_attack);
         sim.stop_attack();
         assert!(!sim.is_under_attack);
+    }
+}
+
+#[cfg(test)]
+mod angle_diagnostics {
+    use crate::simulation::builder::SimulatorBuilder;
+    use configs::backend::QberConfig;
+    use std::collections::BTreeMap;
+
+    /// Ground truth: with QBER forced to 0, which (alice_angle, bob_angle) pairs
+    /// give a deterministic outcome, and what is `(a+b) mod 128` for them?
+    #[test]
+    fn dump_simulator_angle_correlation_table() {
+        let angles = vec![0u8, 32, 96, 64];
+        let mut sim = SimulatorBuilder::new()
+            .with_angles(angles.clone())
+            .with_qb_err(QberConfig::Fixed { value: 0.0 })
+            .build();
+        sim.initialize_session().unwrap();
+
+        // (a_angle, b_angle) -> (count_of_0, count_of_1)
+        let mut table: BTreeMap<(u8, u8), (u32, u32)> = BTreeMap::new();
+        for _ in 0..40 {
+            let batch = sim.generate_correlation_batch().unwrap();
+            for i in 0..crate::BATCH_SIZE {
+                let a = angles[batch.alice_state_index[i] as usize];
+                let b = angles[batch.bob_state_index[i] as usize];
+                let e = table.entry((a, b)).or_insert((0, 0));
+                if batch.results[i] { e.1 += 1 } else { e.0 += 1 }
+            }
+        }
+
+        println!("\n  a   b | (a+b)%128 (a+b)%64 | zeros  ones | deterministic?");
+        println!("  --------------------------------------------------------");
+        for ((a, b), (z, o)) in &table {
+            let det = *z == 0 || *o == 0;
+            println!(
+                "  {:3} {:3} |    {:3}       {:3}   | {:5} {:5} | {}",
+                a,
+                b,
+                (*a as u32 + *b as u32) % 128,
+                (*a as u32 + *b as u32) % 64,
+                z,
+                o,
+                if det { "YES" } else { "no" }
+            );
+        }
     }
 }
