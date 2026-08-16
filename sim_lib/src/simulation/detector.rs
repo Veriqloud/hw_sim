@@ -51,10 +51,17 @@ impl DetectorModel {
     /// in seconds, `dead_time` the detector dead time in seconds and
     /// `dark_count_rate` the dark count rate in counts per second.
     ///
-    /// With `decoy` present, `eta` is the transmission seen by one photon and the
-    /// per-intensity signal click probability is `1 − e^(−µ·η)`. Without it the
-    /// simulator keeps its single-photon-source reading of `eta` as the signal
-    /// click probability itself.
+    /// The two modes model two different sources, by design:
+    ///
+    /// - **Decoy mode** models an attenuated laser. Each pulse is a coherent state
+    ///   of mean photon number µ, so it clicks with probability `1 − e^(−µ·η)`.
+    /// - **Non-decoy mode** models an ideal single-photon source. Every pulse
+    ///   carries exactly one photon, which arrives with probability `η` — so `η`
+    ///   *is* the signal click probability, with no photon-number statistics to
+    ///   average over.
+    ///
+    /// Both then pass through the same detector: dark counts and dead time apply
+    /// identically either way.
     pub(crate) fn new(
         eta: f64,
         pulse_distance: f64,

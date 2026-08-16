@@ -36,11 +36,27 @@ The configuration files can be generated using the [QLine Auto Setup Tool](https
 
 This tool simplifies the setup and deployment of Alice (source) and Bob (detector) nodes by automatically generating all necessary configuration files and run scripts.
 
+#### Source model
+
+`eta` is the single-photon transmission of the channel. What a pulse *is*
+depends on whether `decoy_states` is configured, and the two model different
+sources on purpose:
+
+*   **With `decoy_states`** the source is an attenuated laser. Each pulse is a
+    coherent state of mean photon number µ and clicks with probability
+    `1 − e^(−µ·η)`, so the photon-number statistics that the decoy-state
+    analysis depends on are present.
+*   **Without `decoy_states`** the source is an ideal single-photon source. Every
+    pulse carries exactly one photon, which arrives with probability `eta` — so
+    `eta` is the click probability directly. There are no multi-photon pulses,
+    which is exactly why no decoy analysis is needed in this mode.
+
 #### Detector model
 
 Three `backend_config` parameters describe the single-photon detector and the
-pace it runs at. All are optional and fall back to the defaults below, so
-configuration files written before they existed keep loading unchanged.
+pace it runs at. They apply identically in both source modes. All are optional
+and fall back to the defaults below, so configuration files written before they
+existed keep loading unchanged.
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
@@ -54,11 +70,11 @@ that floor the gaps are drawn from the detector's arrival statistics rather than
 being a fixed stride, which means the observed count rate saturates at
 `1 / dead_time` however bright the source is — 100 kcps at the default.
 
-Note that this caps throughput: with `pulse_distance = 1e-8` and `eta = 0.1` the
-raw click rate would be 10 Mcps, but a real detector with a 10 µs dead time
-cannot deliver more than 100 kcps, and the simulator's rate limiter now slows
-generation to match. Lower `dead_time` if you need the old throughput for a
-test; leave it at the physical value for anything that looks at rates.
+Note that this caps throughput: with the shipped `pulse_distance = 1e-8` and
+`eta = 0.01` the raw click rate would be 1 Mcps, but a real detector with a 10 µs
+dead time cannot deliver more than 100 kcps, and the simulator's rate limiter
+slows generation to match. Lower `dead_time` if a test needs the uncapped rate;
+leave it at the physical value for anything that looks at rates.
 
 **Dark counts** fire whether or not Alice's pulse arrived, so they carry a result
 uncorrelated with her state and are wrong half the time after sifting. Because a
