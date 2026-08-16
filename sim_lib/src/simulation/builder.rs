@@ -3,8 +3,8 @@ use rand_pcg::Pcg64Mcg;
 use std::time::Instant;
 
 use configs::backend::{
-    Configuration, DecoyStatesConfig, QberConfig, DEFAULT_DARK_COUNT_RATE, DEFAULT_DEAD_TIME,
-    DEFAULT_ETA, DEFAULT_SPEEDUP,
+    AfterpulseComponent, Configuration, DecoyStatesConfig, QberConfig, DEFAULT_DARK_COUNT_RATE,
+    DEFAULT_DEAD_TIME, DEFAULT_ETA, DEFAULT_SPEEDUP,
 };
 
 use crate::{
@@ -29,6 +29,7 @@ pub struct SimulatorBuilder {
     pub decoy_states: Option<DecoyStatesConfig>,
     pub dead_time: f64,
     pub dark_count_rate: f64,
+    pub afterpulse: Vec<AfterpulseComponent>,
     pub speedup: f64,
 }
 
@@ -52,6 +53,7 @@ impl SimulatorBuilder {
             .with_decoy_states(conf.decoy_states.clone())
             .with_dead_time(conf.dead_time)
             .with_dark_count_rate(conf.dark_count_rate)
+            .with_afterpulse(conf.afterpulse.clone())
             .with_speedup(conf.speedup)
             .build()
     }
@@ -77,6 +79,7 @@ impl SimulatorBuilder {
             decoy_states: self.decoy_states.clone(),
             dead_time: self.dead_time,
             dark_count_rate: self.dark_count_rate,
+            afterpulse: self.afterpulse.to_owned(),
             speedup: self.speedup,
         }
     }
@@ -153,6 +156,14 @@ impl SimulatorBuilder {
         self
     }
 
+    /// Exponential components of the detector's afterpulse hazard. An empty list
+    /// disables afterpulsing; `configs::backend::reference_afterpulse()` holds the
+    /// measured parameters of the AUREA detector.
+    pub fn with_afterpulse(&mut self, afterpulse: Vec<AfterpulseComponent>) -> &mut Self {
+        self.afterpulse = afterpulse;
+        self
+    }
+
     /// How much faster than real time the simulation runs. 1.0 is real time.
     pub fn with_speedup(&mut self, speedup: f64) -> &mut Self {
         self.speedup = speedup;
@@ -181,6 +192,9 @@ impl Default for SimulatorBuilder {
             decoy_states: None,
             dead_time: DEFAULT_DEAD_TIME,
             dark_count_rate: DEFAULT_DARK_COUNT_RATE,
+            // Off by default: afterpulsing is a property of a specific detector,
+            // and there is no generic value that is better than none.
+            afterpulse: Vec::new(),
             speedup: DEFAULT_SPEEDUP,
         }
     }
@@ -246,6 +260,7 @@ pub mod tests {
                 decoy_states: None,
                 dead_time: 10e-6,
                 dark_count_rate: 100.,
+                afterpulse: Vec::new(),
                 speedup: 4.,
             },
             sim

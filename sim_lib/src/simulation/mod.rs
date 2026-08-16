@@ -1,4 +1,6 @@
-use configs::backend::{DecoyStatesConfig, QberConfig};
+use configs::backend::{
+    AfterpulseComponent, DecoyStatesConfig, MAX_AFTERPULSE_COMPONENTS, QberConfig,
+};
 use rand::{RngExt, SeedableRng};
 use rand_pcg::Pcg64Mcg;
 use std::time::{Duration, Instant};
@@ -45,6 +47,8 @@ pub struct Simulator {
     pub dead_time: f64,
     /// Detector dark count rate in counts per second. 0 disables it.
     pub dark_count_rate: f64,
+    /// Exponential components of the afterpulse hazard. Empty disables it.
+    pub afterpulse: Vec<AfterpulseComponent>,
     /// How much faster than real time the simulation runs. See
     /// [`configs::backend::Configuration::speedup`].
     pub speedup: f64,
@@ -62,6 +66,7 @@ impl Simulator {
             self.dead_time,
             self.dark_count_rate,
             self.decoy_states.as_ref(),
+            &self.afterpulse,
         )
     }
 
@@ -161,14 +166,23 @@ impl Simulator {
         // Uniforms for the detector draws, taken from the dedicated stream and in a
         // fixed order, so Alice's and Bob's sequences stay aligned regardless of
         // which detector effects a given configuration enables.
+        //
+        // The afterpulse draws are taken for every click whether or not any
+        // components are configured, so switching afterpulsing on and off shifts
+        // neither stream.
         let mut intensity_rand = [0f64; BATCH];
         let mut dark_rand = [0f64; BATCH];
         let mut gap_rand = [0f64; BATCH];
+        let mut afterpulse_rand = [[0f64; MAX_AFTERPULSE_COMPONENTS]; BATCH];
         for i in 0..BATCH {
             intensity_rand[i] = self.detector_rng.random();
             dark_rand[i] = self.detector_rng.random();
-            // `random()` yields [0, 1); the geometric inverse needs (0, 1].
+            // `random()` yields [0, 1); the geometric and exponential inverses
+            // need (0, 1].
             gap_rand[i] = 1.0 - self.detector_rng.random::<f64>();
+            for u in afterpulse_rand[i].iter_mut() {
+                *u = 1.0 - self.detector_rng.random::<f64>();
+            }
         }
 
         let mut alice_state_index = [0u8; BATCH];
@@ -176,12 +190,18 @@ impl Simulator {
         let mut results = BitArray::<[u8; BATCH_BYTES], Lsb0>::ZERO;
         let mut decoy_states = BitArray::<[u8; BATCH_BYTES], Lsb0>::ZERO;
         let mut dark_counts = BitArray::<[u8; BATCH_BYTES], Lsb0>::ZERO;
+        let mut afterpulses = BitArray::<[u8; BATCH_BYTES], Lsb0>::ZERO;
         let mut gc_values = [0u64; BATCH];
         let mut slot = 0u64;
 
         for i in 0..BATCH {
             let alice_basis_index = (alice_basis_rand[i] % num_angles) as usize;
             let bob_basis_index = (bob_basis_rand[i] % num_angles) as usize;
+
+            // When this click lands and what fired it. Both come from the same
+            // draw: the cause is decided by which hazard won the race to end the
+            // interval, so it cannot be sampled independently of the gap.
+            let click = detector.sample_click(gap_rand[i], &afterpulse_rand[i]);
 
             // Calculate the total angle. Angles are u8 offsets in a 128-step circle.
             // The +32 simulates Alice sending a |+> state instead of |0>.
@@ -194,17 +214,21 @@ impl Simulator {
             // P(µ | click) ∝ p_µ·Q_µ, not the prior: the batch is generated in
             // click space, so labelling by the prior would give both intensities
             // the same count rate and destroy the decoy signal.
-            let intensity = detector.intensity_for_click(intensity_rand[i]);
+            // For an afterpulse this is the prior, not the posterior — see
+            // `intensity_for_click`.
+            let intensity = detector.intensity_for_click(click.afterpulse, intensity_rand[i]);
 
             // Given the intensity, did the pulse actually arrive or did the
             // detector fire on its own? The dim intensity is missed more often, so
             // it collects the larger dark share — that is what lifts e_mu2 above
             // e_mu1 and leaves a real vacuum yield for the decoy bound to find.
-            let is_dark = detector.is_dark_click(intensity, dark_rand[i]);
+            // An afterpulse has its own cause and is neither.
+            let is_dark = !click.afterpulse && detector.is_dark_click(intensity, dark_rand[i]);
 
-            let result = if is_dark {
-                // A dark count knows nothing about Alice's state: the outcome is
-                // uncorrelated, which costs 50 % errors once the bases match.
+            let result = if is_dark || click.afterpulse {
+                // Neither a dark count nor an afterpulse knows anything about
+                // Alice's state: the outcome is uncorrelated, which costs 50 %
+                // errors once the bases match.
                 result_rand[i] & 1 == 1
             } else {
                 // Determine the measurement result based on the total angle.
@@ -224,6 +248,7 @@ impl Simulator {
             bob_state_index[i] = bob_basis_index as u8;
             results.set(i, result);
             dark_counts.set(i, is_dark);
+            afterpulses.set(i, click.afterpulse);
 
             if decoy_enabled {
                 // false = signal (mu1), true = decoy (mu2).
@@ -233,7 +258,7 @@ impl Simulator {
 
             // Advance the pulse counter to this click. The gap already includes the
             // dead time, so GC values can never land closer than the detector allows.
-            slot += detector.sample_gap(gap_rand[i]);
+            slot += click.gap;
             gc_values[i] = slot;
         }
 
@@ -244,6 +269,7 @@ impl Simulator {
             results,
             decoy_states,
             dark_counts,
+            afterpulses,
         })
     }
 
@@ -595,6 +621,145 @@ mod tests {
             (observed - expected).abs() < 0.02,
             "mu1 click share {observed} deviates from the expected {expected}"
         );
+    }
+
+    /// End to end at the reference operating point: 80 MHz gating, 4.19 µs dead
+    /// time, the measured afterpulse hazard and an illumination matched to the
+    /// fitted uncorrelated hazard. The batches must then show what the detector
+    /// showed — 45 % of clicks afterpulses — and, since an afterpulse carries no
+    /// information about Alice's bit, half of those must land as sifted errors
+    /// even with the configured QBER at zero.
+    ///
+    /// That ~22 % is the honest error floor of this detector before software
+    /// filtering, and the reason the report treats afterpulsing as the dominant
+    /// term in the error budget rather than a correction.
+    #[test]
+    fn afterpulses_are_the_error_budget_at_the_reference_operating_point() {
+        let mut sim = SimulatorBuilder::new()
+            .with_hardware(HardwareBuilder::new().with_pulse_distance(12.5e-9).build())
+            .with_angles(vec![0, 32, 96, 64])
+            .with_qb_err(QberConfig::Fixed { value: 0.0 })
+            .with_eta(6.0253e-5)
+            .with_dead_time(4.1875e-6)
+            .with_dark_count_rate(0.0)
+            .with_afterpulse(configs::backend::reference_afterpulse())
+            .with_rate_limiter(false)
+            .build();
+        let angles = sim.angles.clone();
+
+        sim.initialize_session().unwrap();
+        let (mut clicks, mut afterpulses) = (0usize, 0usize);
+        let (mut sifted, mut errors, mut sifted_ap, mut stray) = (0usize, 0usize, 0usize, 0usize);
+        for _ in 0..16 {
+            let batch = sim.generate_batch().unwrap();
+            clicks += BATCH_SIZE;
+            afterpulses += batch.afterpulses.count_ones();
+            for i in 0..BATCH_SIZE {
+                assert!(
+                    !(batch.afterpulses[i] && batch.dark_counts[i]),
+                    "a click must have one cause"
+                );
+
+                let a = angles[batch.alice_state_index[i] as usize] as u32;
+                let b = angles[batch.bob_state_index[i] as usize] as u32;
+                let offset = ((a + b + 32) as u8 & 127) as usize;
+                let expected = match OVERLAP_PROBABILITIES[offset] {
+                    0 => true,
+                    u16::MAX => false,
+                    _ => continue,
+                };
+
+                sifted += 1;
+                if batch.afterpulses[i] {
+                    sifted_ap += 1;
+                }
+                if batch.results[i] != expected {
+                    errors += 1;
+                    if !batch.afterpulses[i] {
+                        // A photon detection can only err on the 1-in-65536 tie in
+                        // the u16 outcome comparison, not from any detector effect.
+                        stray += 1;
+                    }
+                }
+            }
+        }
+
+        let share = afterpulses as f64 / clicks as f64;
+        assert!(
+            (share - 0.4483).abs() < 0.02,
+            "afterpulse share {share} should match the measured 0.45"
+        );
+
+        assert!(
+            (stray as f64) < 1e-3 * sifted as f64,
+            "{stray} of {sifted} sifted errors came from something other than an afterpulse"
+        );
+
+        let qber = errors as f64 / sifted as f64;
+        let expected = 0.5 * sifted_ap as f64 / sifted as f64;
+        assert!(
+            (qber - expected).abs() < 0.02,
+            "sifted QBER {qber} should be half the afterpulse share {expected}"
+        );
+        assert!(qber > 0.15, "QBER {qber} should sit near the 22 % floor");
+    }
+
+    /// Afterpulsing is caused by an *earlier* avalanche, so the intensity drawn for
+    /// the slot it lands in is still a fresh coin toss: afterpulse clicks must
+    /// split between the intensities as the prior, not as the click posterior.
+    ///
+    /// This is the property that keeps decoy estimation meaningful. Because the
+    /// afterpulse background is common to both intensities instead of tracking
+    /// their brightness, it behaves like an inflated vacuum yield rather than
+    /// corrupting the photon-number structure the decoy bound rests on.
+    #[test]
+    fn afterpulse_clicks_follow_the_intensity_prior() {
+        let ds = DecoyStatesConfig {
+            mu1: 0.5,
+            mu2: 0.1,
+            p1: 0.7,
+        };
+        let mut sim = SimulatorBuilder::new()
+            .with_hardware(HardwareBuilder::new().with_pulse_distance(12.5e-9).build())
+            .with_angles(vec![0, 32, 96, 64])
+            .with_qb_err(QberConfig::Fixed { value: 0.0 })
+            .with_eta(2e-4)
+            .with_dead_time(4.1875e-6)
+            .with_dark_count_rate(0.0)
+            .with_decoy_states(Some(ds.clone()))
+            .with_afterpulse(configs::backend::reference_afterpulse())
+            .with_rate_limiter(false)
+            .build();
+
+        sim.initialize_session().unwrap();
+        // [ordinary, afterpulse] tallies of clicks and of mu1 clicks.
+        let (mut clicks, mut mu1) = ([0usize; 2], [0usize; 2]);
+        for _ in 0..16 {
+            let batch = sim.generate_batch().unwrap();
+            for i in 0..BATCH_SIZE {
+                let kind = batch.afterpulses[i] as usize;
+                clicks[kind] += 1;
+                // decoy_states: false = mu1 (signal), true = mu2.
+                mu1[kind] += !batch.decoy_states[i] as usize;
+            }
+        }
+
+        let r = |mu: f64| 1.0 - (-mu * 2e-4f64).exp();
+        let posterior = ds.p1 * r(ds.mu1) / (ds.p1 * r(ds.mu1) + (1.0 - ds.p1) * r(ds.mu2));
+        let share = |k: usize| mu1[k] as f64 / clicks[k] as f64;
+
+        assert!(
+            (share(1) - ds.p1).abs() < 0.02,
+            "afterpulse clicks split {} mu1, the prior is {}",
+            share(1),
+            ds.p1
+        );
+        assert!(
+            (share(0) - posterior).abs() < 0.02,
+            "ordinary clicks split {} mu1, the posterior is {posterior}",
+            share(0)
+        );
+        assert!(posterior > ds.p1 + 0.1, "the two must be distinguishable");
     }
 
     /// A speedup must change only the pace, never the physics: the same seed has to

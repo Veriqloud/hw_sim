@@ -52,6 +52,51 @@ pub struct DecoyStatesConfig {
     pub p1: f64,
 }
 
+/// One exponential component of the detector's afterpulse hazard.
+///
+/// After an avalanche, charges trapped in the multiplication region are released
+/// with a lifetime `tau`; each release that lands in an armed gate fires a click.
+/// A single trap population therefore contributes an afterpulse rate
+/// `λ(t) = (p_ap / tau) · e^(−t/tau)` per unit time after the avalanche.
+///
+/// Real InGaAs SPADs need more than one such population: the measured hazard of
+/// the reference detector is a sum of two exponentials, a fast ~3.5 µs one and a
+/// slow ~17 µs one, and it is the slow one that survives a long hold-off.
+#[derive(Debug, Deserialize, Serialize, PartialEq, Clone, JsonSchema)]
+pub struct AfterpulseComponent {
+    /// Detrapping time constant in seconds.
+    pub tau: f64,
+    /// Afterpulses this population produces per avalanche *at zero hold-off*,
+    /// `p_ap = ∫₀^∞ λ(t) dt`.
+    ///
+    /// It is an expected number, not a probability, so values above 1 are legal
+    /// (they mean the trap population would re-trigger the detector more than
+    /// once if it were never blanked). The dead time suppresses it to
+    /// `p_ap · e^(−dead_time/tau)`, which is what the detector actually shows —
+    /// so this is the dead-time-independent way to state the parameter.
+    pub p_ap: f64,
+}
+
+/// Afterpulse parameters of the reference detector: the AUREA gated InGaAs SPAD
+/// characterised in `afterpulse_decoy_report.pdf`, fitted by maximum likelihood
+/// on 521 471 inter-click intervals taken at 80 MHz with a 4.19 µs dead time.
+///
+/// At that dead time the two components contribute 0.3815 and 0.2413 afterpulses
+/// per armed cycle, i.e. ~45 % of all clicks are afterpulses — a heavily
+/// afterpulsing operating point, and the one the decoy analysis was done for.
+pub fn reference_afterpulse() -> Vec<AfterpulseComponent> {
+    vec![
+        AfterpulseComponent {
+            tau: 3.5183e-6,
+            p_ap: 1.2543,
+        },
+        AfterpulseComponent {
+            tau: 1.73944e-5,
+            p_ap: 0.30703,
+        },
+    ]
+}
+
 /// Single-photon transmission of the channel.
 pub const DEFAULT_ETA: f64 = 0.01;
 
@@ -111,7 +156,22 @@ pub struct Configuration {
     /// Decoy-state parameters. Absent means decoy mode is disabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decoy_states: Option<DecoyStatesConfig>,
+    /// Exponential components of the detector's afterpulse hazard. Empty (the
+    /// default) disables afterpulsing; [`reference_afterpulse`] holds the measured
+    /// parameters of the AUREA detector.
+    ///
+    /// Only the first [`MAX_AFTERPULSE_COMPONENTS`] entries are used.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub afterpulse: Vec<AfterpulseComponent>,
 }
+
+/// Components of the afterpulse hazard the detector model keeps.
+///
+/// Two is what the measured hazard needs: the fit prefers a double exponential
+/// and gains only marginally from a third component. The bound is fixed so a
+/// click always consumes the same number of random draws, which is what keeps
+/// Alice's and Bob's streams aligned across configuration changes.
+pub const MAX_AFTERPULSE_COMPONENTS: usize = 2;
 
 impl Default for Configuration {
     fn default() -> Self {
@@ -125,6 +185,7 @@ impl Default for Configuration {
             dark_count_rate: DEFAULT_DARK_COUNT_RATE,
             speedup: DEFAULT_SPEEDUP,
             decoy_states: Default::default(),
+            afterpulse: Vec::new(),
         }
     }
 }

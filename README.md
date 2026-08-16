@@ -53,7 +53,7 @@ sources on purpose:
 
 #### Detector model
 
-Three `backend_config` parameters describe the single-photon detector and the
+Four `backend_config` parameters describe the single-photon detector and the
 pace it runs at. They apply identically in both source modes. All are optional
 and fall back to the defaults below, so configuration files written before they
 existed keep loading unchanged.
@@ -62,6 +62,7 @@ existed keep loading unchanged.
 | --- | --- | --- |
 | `dead_time` | `10e-6` (10 µs) | Seconds the detector stays blind after a click. `0.0` disables it. |
 | `dark_count_rate` | `100.0` | Dark counts per second. `0.0` disables them. |
+| `afterpulse` | `[]` | Exponential components of the afterpulse hazard. Empty disables it; the shipped files set the measured ones. |
 | `speedup` | `1.0` | How much faster than real time the simulation runs. |
 
 **Dead time** puts a hard floor under the gap between two detections, so the GC
@@ -70,17 +71,66 @@ that floor the gaps are drawn from the detector's arrival statistics rather than
 being a fixed stride, which means the observed count rate saturates at
 `1 / dead_time` however bright the source is — 100 kcps at the default.
 
-Note that this caps throughput: with the shipped `pulse_distance = 1e-8` and
-`eta = 0.01` the raw click rate would be 1 Mcps, but a real detector with a 10 µs
-dead time cannot deliver more than 100 kcps, and the simulator's rate limiter
-slows generation to match. Lower `dead_time` if a test needs the uncapped rate;
-leave it at the physical value for anything that looks at rates.
+Note that this caps throughput: with the shipped `pulse_distance = 12.5e-9` and
+`eta = 0.01` the raw click rate would be 800 kcps, but a real detector with a
+10 µs dead time cannot deliver more than 100 kcps, and the simulator's rate
+limiter slows generation to match. Lower `dead_time` if a test needs the uncapped
+rate; leave it at the physical value for anything that looks at rates.
 
 **Dark counts** fire whether or not Alice's pulse arrived, so they carry a result
 uncorrelated with her state and are wrong half the time after sifting. Because a
 dim pulse is missed more often, a larger share of its clicks are dark — which is
 what makes the decoy intensity's error rate exceed the signal intensity's and
 gives the decoy-state analysis a non-zero vacuum yield to work with.
+
+**Afterpulses** are the detector's memory. An avalanche leaves charge trapped in
+the multiplication region; each carrier that escapes into a later armed gate
+fires the detector again, with nothing to do with what Alice sent. The escape
+rate decays with the trap lifetime, so each component is given as
+
+```json
+"afterpulse": [
+    { "tau": 3.5183e-6,  "p_ap": 1.2543  },
+    { "tau": 1.73944e-5, "p_ap": 0.30703 }
+]
+```
+
+where `tau` is the detrapping time constant in seconds and `p_ap` the afterpulses
+that population would produce per avalanche at *zero* hold-off. The dead time
+suppresses it to `p_ap · e^(−dead_time/tau)`, so the pair above is a property of
+the detector and stays valid when `dead_time` is changed. Real InGaAs SPADs need
+two components — a fast one and a slow one — and it is the slow one that survives
+a long hold-off and sets the residual floor. At most two are used.
+
+The values shown are the measured parameters of the AUREA detector
+(`configs::backend::reference_afterpulse()`), fitted on 521 471 click timestamps,
+and are what the shipped configuration files carry. Long dead times are the
+lever against them: the expected afterpulses per armed cycle fall 0.46 → 0.21 →
+0.095 at 4.19, 10 and 20 µs of hold-off, at the cost of the saturated count rate.
+
+How much they actually cost depends on the operating point, because an
+afterpulse only shows up when it beats the illumination to the next gate:
+
+| Operating point | afterpulse share of clicks | count rate | QBER floor |
+| --- | --- | --- | --- |
+| shipped `hw_sim_config` (10 µs, η = 0.01) | 3 % | 89 kcps (1.003×) | 1.5 % |
+| shipped `hw_sim_decoy_config` (10 µs, µ̄η ≈ 3.8e-3) | 6 % | 76 kcps (1.015×) | 3 % |
+| detector's own point (4.19 µs, µη = 6e-5) | 45 % | 1.78× | 22 % |
+
+The last row is the regime the detector was characterised in and the one the
+decoy-state analysis was done for; reproducing it needs `"dead_time": 4.1875e-6`
+and a far smaller `eta`. Note also that the model resets its memory at every
+click, so it only tracks the *last* avalanche: at the shipped `eta` the
+dimensionless ratio `s = p_uc·tau/T` is well above 1, cumulative afterpulsing
+from several recent avalanches is not represented, and the 3 % above is
+therefore an under-estimate.
+
+Like dark counts, afterpulses are uncorrelated with Alice's state, but they
+differ in one way that matters for decoy analysis: an afterpulse is caused by an
+*earlier* avalanche, so its intensity label follows the prior rather than the
+click posterior. Afterpulsing is therefore a background common to both
+intensities — it inflates the apparent vacuum yield instead of corrupting the
+photon-number structure the decoy bound rests on.
 
 **Speedup** compresses the clock. `"speedup": 10.0` delivers in one second what
 the hardware would take ten seconds to produce, so a session of a given wall-clock

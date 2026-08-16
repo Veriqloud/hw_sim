@@ -36,6 +36,14 @@ pub struct QkdBatch {
     /// detected photon. Never leaves the simulator — no hardware register exposes
     /// it — but it lets tests check the dark-count statistics directly.
     pub dark_counts: BitArray<[u8; BATCH_BYTES], Lsb0>,
+    /// Simulator ground truth: true where the click was an afterpulse, i.e. a
+    /// carrier trapped by an earlier avalanche escaping into an armed gate rather
+    /// than anything arriving in this slot.
+    ///
+    /// Like `dark_counts` it never leaves the simulator. It is disjoint from
+    /// `dark_counts`: a click has one cause, and the three-way split
+    /// (photon / dark / afterpulse) is what the error budget is made of.
+    pub afterpulses: BitArray<[u8; BATCH_BYTES], Lsb0>,
 }
 
 /// `serde` has no impl for `[u64; 1024]`, so round-trip the GC values as a slice.

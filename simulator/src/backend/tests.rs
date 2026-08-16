@@ -36,6 +36,7 @@ fn valid_config() {
             dark_count_rate: 100.0,
             speedup: 1.0,
             decoy_states: None,
+            afterpulse: vec![],
         },
         config_input
     );
@@ -77,6 +78,37 @@ fn valid_config_with_speedup() {
     assert_eq!(config_input.speedup, 10.0);
 }
 
+/// Afterpulse components load from the config and are optional: a file that does
+/// not mention them describes a detector without measurable afterpulsing.
+#[test]
+fn valid_config_with_afterpulse() {
+    let config_json = r#"{
+    "angles": [0, 32, 64, 96],
+    "seed": 7,
+    "eta": 0.1,
+    "qberr": 0.02,
+    "pulse_distance": 12.5e-9,
+    "dead_time": 4.1875e-6,
+    "afterpulse": [
+        { "tau": 3.5183e-6, "p_ap": 1.2543 },
+        { "tau": 1.73944e-5, "p_ap": 0.30703 }
+    ]
+}"#;
+
+    let config_input: Configuration = serde_json::from_str(&config_json).unwrap();
+
+    assert_eq!(
+        config_input.afterpulse,
+        configs::backend::reference_afterpulse()
+    );
+
+    let without: Configuration = serde_json::from_str(
+        r#"{"angles": [0], "seed": 7, "eta": 0.1, "qberr": 0.02, "pulse_distance": 1e-8}"#,
+    )
+    .unwrap();
+    assert!(without.afterpulse.is_empty());
+}
+
 #[test]
 fn valid_config_with_decoy() {
     let config_json = r#"{
@@ -105,6 +137,7 @@ fn valid_config_with_decoy() {
             dark_count_rate: 100.0,
             speedup: 1.0,
             decoy_states: Some(DecoyStatesConfig { mu1: 0.5, mu2: 0.1, p1: 0.5 }),
+            afterpulse: vec![],
         },
         config_input
     );
