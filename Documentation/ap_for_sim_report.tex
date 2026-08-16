@@ -1,0 +1,363 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{booktabs}
+\usepackage{hyperref}
+
+\newcommand{\puc}{p_{\mathrm{uc}}}
+\newcommand{\pap}{p_{\mathrm{ap}}}
+\newcommand{\nd}{n_{\mathrm{d}}}
+
+\title{Afterpulsing in the Click Simulator\\
+       \large A closed-form inter-click law and an exact $O(1)$ sampler}
+\author{Technical note}
+\date{16 August 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+The hardware simulator in \texttt{qline\_backend/hw\_sim} works in \emph{click space}: it
+never iterates over laser pulses, it draws the gap to the next detection. Adding
+afterpulsing therefore means replacing the geometric gap law with the inter-click
+law of a detector that has memory. We re-derive that law from renewal theory,
+check it against the literature and against the $521\,471$ measured click
+timestamps of \texttt{wide\_gates.txt}, and show that it can be sampled
+\emph{exactly} by racing independent hazards --- three uniforms and a handful of
+logarithms per click, no rejection loop, no iteration. The race also returns the cause of each click for
+free, which is what lets the simulator label afterpulses as an
+intensity-independent background, exactly as the decoy analysis requires. An
+independent maximum-likelihood fit reproduces the parameters of
+\texttt{afterpulse\_decoy\_report.pdf} to three significant figures, and the
+implemented sampler reproduces the measured mean inter-click interval
+($9492$ gates against $9489$ measured) and afterpulse fraction ($45\,\%$).
+\end{abstract}
+
+\paragraph{Where things live.} This note documents code in the
+\texttt{qline\_backend} repository (\texttt{hw\_sim/sim\_lib/src/simulation/}).
+The measurement it is calibrated against, the earlier fit script
+(\texttt{apfit\_last2.py}), the raw timestamps (\texttt{wide\_gates.txt}) and the
+decoy-state note (\texttt{afterpulse\_decoy\_report.pdf}) all live in the separate
+\texttt{DecoyState} analysis repository and are referred to by bare filename
+below.
+
+\section{What the simulator needed}
+
+\texttt{DetectorModel} previously described a memoryless detector: in every armed
+gate it fires with a constant probability $\puc$ made of the coherent-state gain
+and the dark counts, so the gap between clicks is $\nd + G$ with $G$ geometric and
+$\nd$ the dead time in gates. That model cannot produce the two things this
+detector is dominated by --- an inflated count rate and an error floor that has
+nothing to do with the channel.
+
+What was required is a \emph{probability distribution in closed form} for the gap,
+fast enough to be evaluated once per emitted click, plus a label saying what
+caused the click. Both are delivered by
+\texttt{DetectorModel::sample\_click}.
+
+\section{Theory}
+
+\subsection{Renewal picture}
+
+A gated SPAD with a non-paralysable dead time is a renewal process in the discrete
+gate index. After a click at gate $0$ the detector is blanked for $\nd$ gates and
+re-arms at $\nd+1$. In each armed gate two kinds of event compete:
+
+\begin{itemize}
+\item \textbf{uncorrelated} events, of constant per-gate probability
+      $\puc = p_q + p_{\mathrm{dc}}$ with $p_q = 1-e^{-\mu\eta}$ --- these have no
+      memory of the previous avalanche;
+\item \textbf{afterpulses}: carriers trapped during the previous avalanche that
+      are released later and fire the detector if they escape into an armed gate.
+      Their per-gate probability $\pap(n)$ decays with the time since the
+      avalanche.
+\end{itemize}
+
+The next click occurs at gate $n$ if the detector survives every intermediate gate
+and then fires,
+\begin{equation}
+p(n) \;=\; \left[\prod_{k=\nd+1}^{n-1}\bigl(1-\puc-\pap(k)\bigr)\right]
+           \bigl(\puc + \pap(n)\bigr), \qquad n \ge \nd+1 .
+\label{eq:exact}
+\end{equation}
+
+The point that is easy to get wrong --- and that is wrong in a good deal of
+published afterpulse bookkeeping --- is that $\pap$ must appear in the
+\emph{survival} factor and not only in the rate. An afterpulse terminates the
+interval just as an ordinary count does. Dropping it from the product makes
+$\sum_n p(n) \neq 1$ and biases the inferred rate upwards, and the bias grows
+precisely in the high-afterpulse regime one cares about.
+
+\subsection{Closed form}
+
+For the multi-exponential trap law
+\begin{equation}
+\pap(n) \;=\; \sum_i a_i\, e^{-n/\kappa_i}, \qquad \kappa_i = \tau_i/T ,
+\end{equation}
+($T$ the gate period) the cumulative hazard is a finite geometric sum, so with
+$m = n-\nd$ the gates since re-arming,
+\begin{equation}
+\boxed{\;
+S(m) \;=\; \Pr[\text{gap} > \nd+m] \;=\; (1-\puc)^{m}\,
+           \exp\!\Bigl[-\sum_i C_i\bigl(1-e^{-m/\kappa_i}\bigr)\Bigr],
+\qquad
+C_i \;=\; \frac{a_i\,e^{-(\nd+1)/\kappa_i}}{1-e^{-1/\kappa_i}} \; }
+\label{eq:closed}
+\end{equation}
+and $p(\nd+m) = S(m-1)-S(m)$. This is Eqs.~(2), (4) and (5) of
+\texttt{afterpulse\_decoy\_report.pdf}, and with $R=1$ it is algebraically
+identical to the \texttt{model()} function of \texttt{apfit\_last2.py}: the
+constant $B_1 = a_1/(1-e^{-1/\tau_1})$ there is the same geometric sum written
+differently, so all three formulations agree exactly.
+
+Equation~\eqref{eq:closed} replaces $\ln(1-h)$ by $-h$ in the afterpulse part only.
+That is not merely asymptotic hand-waving here: at the reference operating point
+the largest per-gate afterpulse hazard is $1.5\times10^{-3}$, and comparing
+\eqref{eq:closed} with the exact product \eqref{eq:exact} numerically gives a
+maximum relative survival error of $2.3\times10^{-4}$, a total-variation distance
+between the two gap distributions of $1.3\times10^{-4}$, and a mean interval
+differing by $0.02\,\%$. The closed form is, for simulation purposes, the model.
+
+\subsection{The constants have a physical reading}
+
+$C_i$ is the \emph{expected number of afterpulses} that trap population produces
+per armed cycle. Two consequences are used throughout:
+\begin{equation}
+P_{\mathrm{ap}}^{\mathrm{eff}} = 1-e^{-\sum_i C_i},
+\qquad\qquad
+C_i(\tau_{\mathrm{d}}) = P^0_i\, e^{-\tau_{\mathrm{d}}/\tau_i} .
+\label{eq:deadtime}
+\end{equation}
+The first is the probability that a click leaves at least one afterpulse behind;
+the second is the measured exponential suppression by hold-off, with
+$P^0_i = C_i(\tau_{\mathrm{d}}{=}0)$ the zero-hold-off cumulative. Writing the parameters as $(\tau_i, P^0_i)$ makes them
+independent of both the dead time and the repetition rate, which is what the
+simulator configuration needs, since both are free there.
+
+\subsection{Relation to the literature}
+
+Two model families are used for InGaAs/InP SPADs: multi-exponential detrapping and
+a power law $t^{-\alpha}$ with $\alpha\approx1.2$ \cite{itzler2012}. Ziarkash
+\emph{et al.} \cite{ziarkash2018} compared detectors under one procedure and found
+that nominally identical devices follow \emph{different} models, and concluded
+that each detector must be characterised individually --- which is what was done
+here. A double exponential is strongly preferred by the likelihood for this
+device; a third component improves it only marginally. We adopt the
+multi-exponential form because it is the one that fits \emph{this} detector and
+because it is the form that makes \eqref{eq:closed} closed.
+
+The renewal treatment above also subsumes the recursive afterpulse bookkeeping of
+Losev \emph{et al.} \cite{losev2022}. Their ``first-order'' result
+$P = P_0/(1-p_{\mathrm{ap}})$ --- the geometric series of afterpulses generating
+afterpulses --- is the mean-field limit of \eqref{eq:closed}: it is what one gets
+when the afterpulse tail is fully resolved before the next click, i.e.\ when the
+dimensionless ratio $s = \puc\tau_{\mathrm{ap}}/T$ is small. At our operating
+point $s = 0.017$ and $0.084$ for the two components, and the mean-field estimate
+of the click rate is $1.12\times10^{-4}$ per gate against the renewal value
+$1.05\times10^{-4}$ --- $6\,\%$ high already. The renewal form is the one to
+simulate.
+
+The known limitation of this class of model is the same in all of these
+references: the hazard is reset at each click, so only the \emph{last} avalanche
+is remembered. Real cumulative afterpulsing (higher-order afterpulses from several
+recent avalanches, reported in \cite{ziarkash2018,losev2022}) is not represented,
+and matters once $s \gtrsim 1$. Section~\ref{sec:limits} returns to this.
+
+\section{Verification against the measured data}
+
+The formula was re-fitted independently of the earlier analysis: maximum
+likelihood on the $521\,161$ inter-click intervals of \texttt{wide\_gates.txt}
+above the dead-time edge ($\nd = 335$ gates $=4.1875\,\mu$s at $80\,$MHz), using
+\eqref{eq:closed} directly.
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lrrr}
+\toprule
+ & this fit & \texttt{afterpulse\_decoy\_report} & unit \\
+\midrule
+$\puc$   & $6.025\times10^{-5}$ & $6.0\times10^{-5}$ & per gate \\
+$\tau_1$ & $3.518$              & $3.52$             & $\mu$s \\
+$B_1$    & $1.358\times10^{-3}$ & $1.35\times10^{-3}$& per gate, re-arm ref. \\
+$\tau_2$ & $17.394$             & $17.4$             & $\mu$s \\
+$B_2$    & $1.735\times10^{-4}$ & $1.73\times10^{-4}$& per gate, re-arm ref. \\
+\midrule
+$P_{\mathrm{ap}}^{\mathrm{eff}}$ & \multicolumn{2}{c}{$0.4636$} & \\
+mean interval & $9492$ & $9489$ (measured) & gates \\
+\bottomrule
+\end{tabular}
+\caption{Independent maximum-likelihood fit of \eqref{eq:closed} against the
+published one. The two agree to three significant figures. The mean interval is
+\emph{not} a fitted quantity: it is what the fitted hazards predict, and it lands
+within $0.03\,\%$ of the measurement.}
+\end{table}
+
+Additional checks: $\sum_n p(n) = 1$ to machine precision, as it must be once the
+afterpulse term is kept in the survival. A binned goodness-of-fit over $102$
+log-spaced bins gives $\chi^2/\mathrm{dof} = 6.9$ --- the model is not perfect at
+half a million events, with residual structure at $m\sim10^2$--$10^4$ and in the
+far tail, consistent with the residuals in the original report and with a continuous
+spread of trap lifetimes rather than exactly two. It is far more than adequate for
+a simulator.
+
+\section{Sampling it exactly}
+\label{sec:sampler}
+
+\eqref{eq:closed} has no closed-form inverse for more than one exponential, so
+inverse-CDF sampling would need a root search per click. It is not necessary. The
+survival \eqref{eq:closed} is a \emph{product} of independent survivals, one per
+hazard, so the interval is exactly the minimum of independent competing risks:
+
+\begin{align}
+\text{uncorrelated:}&\quad M_{\mathrm{uc}} = \Bigl\lceil \ln u_0 / \ln(1-\puc) \Bigr\rceil ,\\[2pt]
+\text{component } i:&\quad
+  M_i = \begin{cases}
+    \bigl\lceil -\kappa_i \ln\!\left(1 - E_i/C_i\right) \bigr\rceil, & E_i < C_i,\\[2pt]
+    \infty, & E_i \ge C_i,
+  \end{cases}
+  \qquad E_i = -\ln u_i ,\\[2pt]
+\text{gap} &= \nd + \min\bigl(M_{\mathrm{uc}}, M_1, M_2\bigr).
+\end{align}
+
+$M_{\mathrm{uc}}$ is the usual geometric inverse. $M_i$ inverts the component's
+cumulative hazard, which rises from $0$ only to $C_i$; the resulting distribution
+is \emph{defective}, and that defect is the physics --- the trapped charge escapes
+at most once, with probability $1-e^{-C_i}$, and otherwise never fires at all.
+Since $\Pr[M_{\mathrm{uc}} > m] = (1-\puc)^m$ and $\Pr[M_i > m] = e^{-C_i(1-e^{-m/\kappa_i})}$,
+the minimum has exactly the survival \eqref{eq:closed}. No rejection, no iteration,
+no truncation of the tail.
+
+\paragraph{Cause labelling.} The hazard that wins the race is the cause of the
+click, at no extra cost. Ties (two hazards firing in the same gate) go to the
+earlier one in the list; with per-gate probabilities of order $10^{-4}$ this
+affects about one click in $10^4$ and only mislabels it, never moves it. The
+Monte-Carlo check confirms it: the race labels $44.84\,\%$ of clicks as
+afterpulses where the analytic hazard-ratio labelling gives $44.83\,\%$.
+
+\paragraph{Cost.} Three uniforms and at most five logarithms per click,
+branch-free apart from the defect test: $125\,$ns per click measured in release mode against
+$52\,$ns for the memoryless sampler it replaces. At the reference operating point
+one click spans $\sim9500$ gates, i.e.\ $119\,\mu$s of simulated time, so the
+sampler runs some three orders of magnitude faster than real time and the
+simulator remains rate-limiter-bound, not CPU-bound.
+
+\section{What the simulator does with the label}
+
+A click now carries one of three causes: photon, dark count, afterpulse. Two
+consequences are implemented.
+
+\paragraph{Errors.} An afterpulse is fired by a trapped carrier, not by Alice's
+photon, so its measurement outcome is uncorrelated with her state and is wrong
+half the time after sifting --- like a dark count. At the reference operating
+point this alone puts a $\approx22\,\%$ floor under the QBER before any timing
+filter, which is the report's conclusion that afterpulsing, not dark counts or
+optical misalignment, dominates this detector's error budget.
+
+\paragraph{Decoy intensities.} The afterpulse was caused by an avalanche in some
+\emph{earlier} slot, and the intensity of the pulse in the slot it lands in was
+drawn independently. Its intensity label is therefore taken from the \emph{prior}
+$p_{\mu_1}$, whereas an uncorrelated click keeps the posterior
+$P(\mu\mid\text{click}) \propto p_\mu Q_\mu$ that favours the brighter intensity.
+This is the ``interleaving'' property of §6 of the decoy report expressed at the
+level of a single click: because the afterpulse background is common to both
+intensities rather than tracking their brightness, it inflates the apparent vacuum
+yield $Y_0$ instead of corrupting the photon-number structure the decoy bound
+rests on. Had afterpulses been labelled with the posterior, the simulator would
+have produced streams for which the decoy estimator is inconsistent.
+
+\section{Configuration and reference values}
+
+Each component is configured as $(\tau_i, P^0_i)$ --- lifetime in seconds and
+afterpulses per avalanche at zero hold-off --- from which the model derives
+$\kappa_i = \tau_i/T$ and $C_i$ by \eqref{eq:deadtime}. The measured detector is
+available as \texttt{configs::backend::reference\_afterpulse()}:
+
+\begin{center}
+\begin{tabular}{lrr}
+\toprule
+component & $\tau_i$ [$\mu$s] & $P^0_i$ \\
+\midrule
+fast & $3.5183$  & $1.2543$ \\
+slow & $17.3944$ & $0.30703$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+At the $4.19\,\mu$s dead time these give $C_1 = 0.3815$, $C_2 = 0.2413$, so
+$45\,\%$ of clicks are afterpulses and the count rate is $1.78\times$ what the
+illumination alone would give. Lengthening the dead time is the only lever:
+$P_{\mathrm{ap}}^{\mathrm{eff}}$ falls $0.46 \to 0.21 \to 0.095$ at $4$, $10$ and
+$20\,\mu$s, at the cost of the saturated count rate --- and it is the slow
+component that survives long hold-off and sets the residual floor.
+
+Afterpulsing is \textbf{off by default} (empty component list), so existing
+configurations and their statistics are unchanged.
+
+\section{Validation in the test suite}
+
+\begin{itemize}
+\item the sampled survival matches \eqref{eq:closed} at $m = 10 \dots 5\times10^4$
+      over $4\times10^5$ samples (the correctness claim of the race);
+\item at the reference operating point the sampler reproduces the measured mean
+      interval and the $44.8\,\%$ afterpulse share, and
+      $P_{\mathrm{ap}}^{\mathrm{eff}}$ matches the fitted $0.46$;
+\item afterpulsing inflates the count rate by the predicted $1.78\times$;
+\item the per-component dead-time suppression follows $e^{-\Delta\tau_{\mathrm{d}}/\tau_i}$
+      to $10^{-3}$, and reproduces the report's $0.46/0.21/0.095$ figures;
+\item with no components configured the gap is bit-identical to the old geometric
+      one, whatever the afterpulse uniforms are;
+\item end to end, sifted errors at zero configured QBER come only from
+      afterpulses and equal half the afterpulse share;
+\item afterpulse clicks follow the intensity prior while ordinary clicks follow the
+      posterior.
+\end{itemize}
+
+The detector draws a fixed number of uniforms per click whether or not
+afterpulsing is enabled, so Alice's and Bob's streams stay aligned across
+configuration changes; up to two components are supported for that reason.
+
+\section{Limitations}
+\label{sec:limits}
+
+\begin{enumerate}
+\item \textbf{Single-reset memory.} The hazard is reset at every click, so only the
+      last avalanche is remembered. Cumulative afterpulsing from several recent
+      avalanches is not modelled and the simulator therefore \emph{under}-counts
+      afterpulsing when $s = \puc\tau_{\mathrm{ap}}/T \gtrsim 1$. At the reference
+      point $s \le 0.084$ and the approximation is good; at much higher flux or
+      much shorter dead time it is optimistic. Note the fit was made under the
+      same assumption, so simulator and characterisation are at least consistent.
+\item \textbf{Extrapolation in dead time.} $P^0_i$ is an extrapolation of
+      \eqref{eq:deadtime} to zero hold-off from data taken at $4.19\,\mu$s; the
+      fast component's $P^0_1 = 1.25$ is an expected count, not a probability, and
+      should not be read as physics on its own. Simulating dead times far below
+      $4\,\mu$s extrapolates the measurement and compounds limitation 1.
+\item \textbf{Two components, exponential form.} Justified for this detector by the
+      likelihood, but $\chi^2/\mathrm{dof} = 6.9$ says the true trap distribution
+      is somewhat broader than two lifetimes. A third component is a one-constant
+      change (\texttt{MAX\_AFTERPULSE\_COMPONENTS}), at two more logarithms per click.
+\item \textbf{Gate resolution.} Everything is per-gate; sub-gate timing of the
+      avalanche and the gate profile are not modelled, which is also why the
+      software-filter acceptance $f$ of the decoy report has no counterpart here.
+\end{enumerate}
+
+\begin{thebibliography}{9}
+\bibitem{itzler2012} M.~A. Itzler, X. Jiang, M. Entwistle,
+  \emph{Power law temporal dependence of InGaAs/InP SPAD afterpulsing},
+  J. Mod. Opt. \textbf{59}, 1472 (2012).
+\bibitem{ziarkash2018} A.~W. Ziarkash, S.~K. Joshi, M. Stip\v{c}evi\'{c}, R. Ursin,
+  \emph{Comparative study of afterpulsing behavior and models in single photon
+  counting avalanche photo diode detectors},
+  Sci. Rep. \textbf{8}, 5076 (2018).
+\bibitem{losev2022} A.~V. Losev \emph{et al.},
+  \emph{Dead time duration and active reset influence on the afterpulse
+  probability of InGaAs/InP single-photon avalanche diodes},
+  arXiv:2104.03919 (2022).
+\bibitem{report} \emph{Afterpulse-Aware Decoy-State Key-Rate Analysis for a Gated
+  InGaAs Single-Photon Detector}, technical note, June 2026
+  (\texttt{afterpulse\_decoy\_report.pdf}).
+\end{thebibliography}
+
+\end{document}
