@@ -36,6 +36,50 @@ The configuration files can be generated using the [QLine Auto Setup Tool](https
 
 This tool simplifies the setup and deployment of Alice (source) and Bob (detector) nodes by automatically generating all necessary configuration files and run scripts.
 
+#### Detector model
+
+Three `backend_config` parameters describe the single-photon detector and the
+pace it runs at. All are optional and fall back to the defaults below, so
+configuration files written before they existed keep loading unchanged.
+
+| Parameter | Default | Meaning |
+| --- | --- | --- |
+| `dead_time` | `10e-6` (10 µs) | Seconds the detector stays blind after a click. `0.0` disables it. |
+| `dark_count_rate` | `100.0` | Dark counts per second. `0.0` disables them. |
+| `speedup` | `1.0` | How much faster than real time the simulation runs. |
+
+**Dead time** puts a hard floor under the gap between two detections, so the GC
+values the simulator emits are never closer together than `dead_time`. Beyond
+that floor the gaps are drawn from the detector's arrival statistics rather than
+being a fixed stride, which means the observed count rate saturates at
+`1 / dead_time` however bright the source is — 100 kcps at the default.
+
+Note that this caps throughput: with `pulse_distance = 1e-8` and `eta = 0.1` the
+raw click rate would be 10 Mcps, but a real detector with a 10 µs dead time
+cannot deliver more than 100 kcps, and the simulator's rate limiter now slows
+generation to match. Lower `dead_time` if you need the old throughput for a
+test; leave it at the physical value for anything that looks at rates.
+
+**Dark counts** fire whether or not Alice's pulse arrived, so they carry a result
+uncorrelated with her state and are wrong half the time after sifting. Because a
+dim pulse is missed more often, a larger share of its clicks are dark — which is
+what makes the decoy intensity's error rate exceed the signal intensity's and
+gives the decoy-state analysis a non-zero vacuum yield to work with.
+
+**Speedup** compresses the clock. `"speedup": 10.0` delivers in one second what
+the hardware would take ten seconds to produce, so a session of a given wall-clock
+length collects ten times the counts — detections, dark counts and all. It is
+equivalent to scaling `pulse_distance` and `dead_time` down by the factor while
+scaling `dark_count_rate` up by it: every per-pulse probability is left alone, so
+the data is bit-identical to a real-time run of the same seed and only arrives
+sooner. Use it to reach a decoy-state or finite-key sample size without waiting
+out the detector's real 100 kcps ceiling. Values below `1.0` slow the simulation
+down instead.
+
+Speedup is bounded by how fast the host can generate batches; past that point the
+rate limiter stops sleeping and the simulation simply runs flat out, below the
+requested factor.
+
 
 ### Example
 

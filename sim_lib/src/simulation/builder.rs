@@ -2,7 +2,10 @@ use rand::SeedableRng;
 use rand_pcg::Pcg64Mcg;
 use std::time::Instant;
 
-use configs::backend::{Configuration, DecoyStatesConfig, QberConfig};
+use configs::backend::{
+    Configuration, DecoyStatesConfig, QberConfig, DEFAULT_DARK_COUNT_RATE, DEFAULT_DEAD_TIME,
+    DEFAULT_SPEEDUP,
+};
 
 use crate::{
     hardware::{
@@ -24,6 +27,9 @@ pub struct SimulatorBuilder {
     pub use_gcr_padding: bool,
     pub use_rate_limiter: bool,
     pub decoy_states: Option<DecoyStatesConfig>,
+    pub dead_time: f64,
+    pub dark_count_rate: f64,
+    pub speedup: f64,
 }
 
 impl SimulatorBuilder {
@@ -44,6 +50,9 @@ impl SimulatorBuilder {
             .with_seed(conf.seed)
             .with_mode(mode)
             .with_decoy_states(conf.decoy_states.clone())
+            .with_dead_time(conf.dead_time)
+            .with_dark_count_rate(conf.dark_count_rate)
+            .with_speedup(conf.speedup)
             .build()
     }
 
@@ -53,6 +62,7 @@ impl SimulatorBuilder {
             simulator_mode: self.mode,
             rng: self.rng.to_owned(),
             qber_oscillation_rng: Pcg64Mcg::seed_from_u64(self.seed),
+            detector_rng: Pcg64Mcg::seed_from_u64(self.seed),
             eta: self.eta,
             seed: self.seed,
             qb_err: self.qb_err.to_owned(),
@@ -65,6 +75,9 @@ impl SimulatorBuilder {
             last_event_count: 0,
             is_under_attack: false,
             decoy_states: self.decoy_states.clone(),
+            dead_time: self.dead_time,
+            dark_count_rate: self.dark_count_rate,
+            speedup: self.speedup,
         }
     }
 
@@ -127,12 +140,33 @@ impl SimulatorBuilder {
         self.decoy_states = config;
         self
     }
+
+    /// Detector dead time in seconds. 0 disables it.
+    pub fn with_dead_time(&mut self, dead_time: f64) -> &mut Self {
+        self.dead_time = dead_time;
+        self
+    }
+
+    /// Detector dark count rate in counts per second. 0 disables it.
+    pub fn with_dark_count_rate(&mut self, dark_count_rate: f64) -> &mut Self {
+        self.dark_count_rate = dark_count_rate;
+        self
+    }
+
+    /// How much faster than real time the simulation runs. 1.0 is real time.
+    pub fn with_speedup(&mut self, speedup: f64) -> &mut Self {
+        self.speedup = speedup;
+        self
+    }
 }
 
 impl Default for SimulatorBuilder {
     fn default() -> Self {
         SimulatorBuilder {
-            eta: Default::default(),
+            // A lossless channel, matching `configs::backend::Configuration::default()`.
+            // `f64::default()` would be 0.0, i.e. a fully opaque channel in which every
+            // click is a dark count — never what a caller that omits `with_eta` means.
+            eta: 1.0,
             hw: Default::default(),
             modulator_state: Default::default(),
             angles: Default::default(),
@@ -144,6 +178,9 @@ impl Default for SimulatorBuilder {
             use_gcr_padding: true,
             use_rate_limiter: true,
             decoy_states: None,
+            dead_time: DEFAULT_DEAD_TIME,
+            dark_count_rate: DEFAULT_DARK_COUNT_RATE,
+            speedup: DEFAULT_SPEEDUP,
         }
     }
 }
@@ -182,6 +219,9 @@ pub mod tests {
             .with_angles(vec![0, 32, 34, 96])
             .with_gcr_padding(false)
             .with_rate_limiter(false)
+            .with_dead_time(10e-6)
+            .with_dark_count_rate(100.)
+            .with_speedup(4.)
             .build();
 
         assert_eq!(
@@ -190,6 +230,7 @@ pub mod tests {
                 simulator_mode: SimulatorMode::Detector,
                 rng: Pcg64Mcg::seed_from_u64(5),
                 qber_oscillation_rng: Pcg64Mcg::seed_from_u64(5),
+                detector_rng: Pcg64Mcg::seed_from_u64(5),
                 eta: 13.,
                 qb_err: QberConfig::Fixed { value: 42. },
                 now,
@@ -202,6 +243,9 @@ pub mod tests {
                 last_event_count: 0,
                 is_under_attack: false,
                 decoy_states: None,
+                dead_time: 10e-6,
+                dark_count_rate: 100.,
+                speedup: 4.,
             },
             sim
         )

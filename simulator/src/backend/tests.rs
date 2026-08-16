@@ -23,7 +23,8 @@ fn valid_config() {
 
     println!("Backend Config {:?}", &config_input);
 
-    // decoy_states absent in JSON → decoy mode off.
+    // decoy_states absent in JSON → decoy mode off. dead_time and dark_count_rate
+    // absent → the typical detector defaults, so pre-existing configs keep loading.
     assert_eq!(
         Configuration {
             angles: vec![0, 10, 11, 12],
@@ -31,10 +32,49 @@ fn valid_config() {
             eta: 0.1,
             qberr: QberConfig::Fixed { value: 0.02 },
             pulse_distance: 1e-8,
+            dead_time: 10e-6,
+            dark_count_rate: 100.0,
+            speedup: 1.0,
             decoy_states: None,
         },
         config_input
     );
+}
+
+#[test]
+fn valid_config_with_explicit_detector_parameters() {
+    let config_json = r#"{
+    "angles": [0, 32, 64, 96],
+    "seed": 7,
+    "eta": 0.1,
+    "qberr": 0.02,
+    "pulse_distance": 1e-8,
+    "dead_time": 2.5e-6,
+    "dark_count_rate": 250.0
+}"#;
+
+    let config_input: Configuration = serde_json::from_str(&config_json).unwrap();
+
+    assert_eq!(config_input.dead_time, 2.5e-6);
+    assert_eq!(config_input.dark_count_rate, 250.0);
+    // Omitted -> real time.
+    assert_eq!(config_input.speedup, 1.0);
+}
+
+#[test]
+fn valid_config_with_speedup() {
+    let config_json = r#"{
+    "angles": [0, 32, 64, 96],
+    "seed": 7,
+    "eta": 0.1,
+    "qberr": 0.02,
+    "pulse_distance": 1e-8,
+    "speedup": 10.0
+}"#;
+
+    let config_input: Configuration = serde_json::from_str(&config_json).unwrap();
+
+    assert_eq!(config_input.speedup, 10.0);
 }
 
 #[test]
@@ -61,6 +101,9 @@ fn valid_config_with_decoy() {
             eta: 0.1,
             qberr: QberConfig::Fixed { value: 0.05 },
             pulse_distance: 1e-8,
+            dead_time: 10e-6,
+            dark_count_rate: 100.0,
+            speedup: 1.0,
             decoy_states: Some(DecoyStatesConfig { mu1: 0.5, mu2: 0.1, p1: 0.5 }),
         },
         config_input
@@ -328,6 +371,8 @@ fn test_rate_limiting_slow_rate() {
     let batch_size = BATCH_SIZE; // 1024 events per batch
     let total_events = num_batches * batch_size;
 
+    // Dead time and dark counts are switched off so this test measures the rate
+    // limiter alone; the detector model has its own timing tests.
     let mut sim = SimulatorBuilder::new()
         .with_hardware(
             HardwareBuilder::new()
@@ -337,6 +382,8 @@ fn test_rate_limiting_slow_rate() {
         .with_rng(Pcg64Mcg::seed_from_u64(seed))
         .with_mode(SimulatorMode::Detector)
         .with_eta(eta)
+        .with_dead_time(0.0)
+        .with_dark_count_rate(0.0)
         .with_angles(vec![0, 32, 64, 96])
         .with_modulator_state(ModulatorState::Random)
         .build();
@@ -381,6 +428,9 @@ fn test_rate_limiting_high_speed() {
     let batch_size = BATCH_SIZE; // 1024 events per batch
     let total_events = num_batches * batch_size;
 
+    // Dead time off: a 10 us dead time against a 1 ns pulse period would itself
+    // throttle this to 100 kcps, which is the detector's business and not the
+    // rate limiter's. See `test_dead_time_throttles_generation_rate`.
     let mut sim = SimulatorBuilder::new()
         .with_hardware(
             HardwareBuilder::new()
@@ -390,6 +440,8 @@ fn test_rate_limiting_high_speed() {
         .with_rng(Pcg64Mcg::seed_from_u64(seed))
         .with_mode(SimulatorMode::Detector)
         .with_eta(eta)
+        .with_dead_time(0.0)
+        .with_dark_count_rate(0.0)
         .with_angles(vec![0, 32, 64, 96])
         .with_modulator_state(ModulatorState::Random)
         .build();
@@ -416,6 +468,123 @@ fn test_rate_limiting_high_speed() {
         elapsed_time < max_expected_runtime,
         "High-speed rate test failed: Elapsed time ({:?}) was too long, suggesting an artificial delay.",
         elapsed_time
+    );
+}
+
+#[test]
+fn test_dead_time_throttles_generation_rate() {
+    // A detector with a dead time cannot count faster than 1/dead_time however
+    // bright the source is, and the rate limiter must slow the simulator down to
+    // that rate rather than to the raw pulse rate.
+    use std::time::Duration;
+
+    let pulse_distance = 1e-8; // 100 MHz laser
+    let dead_time = 10e-6; // 10 us -> 100 kcps saturation
+    let num_batches = 4;
+    let total_events = num_batches * BATCH_SIZE;
+
+    let mut sim = SimulatorBuilder::new()
+        .with_hardware(
+            HardwareBuilder::new()
+                .with_pulse_distance(pulse_distance)
+                .build(),
+        )
+        .with_rng(Pcg64Mcg::seed_from_u64(99))
+        .with_mode(SimulatorMode::Detector)
+        .with_eta(1.0) // every live slot would click if the detector were free
+        .with_dead_time(dead_time)
+        .with_dark_count_rate(0.0)
+        .with_angles(vec![0, 32, 64, 96])
+        .with_modulator_state(ModulatorState::Random)
+        .build();
+
+    sim.initialize_session().unwrap();
+    let start_time = Instant::now();
+    for _ in 0..num_batches {
+        sim.generate_batch().unwrap();
+    }
+    let elapsed_time = start_time.elapsed();
+    sim.setup_session_end().unwrap();
+
+    // Without the dead time these events would take total_events * pulse_distance
+    // (~41 us); the dead time stretches that to total_events * dead_time (~41 ms).
+    let unthrottled = Duration::from_secs_f64(total_events as f64 * pulse_distance);
+    let expected = Duration::from_secs_f64(total_events as f64 * dead_time);
+
+    assert!(
+        elapsed_time >= expected,
+        "Dead time did not throttle generation: elapsed {:?} < expected {:?} (unthrottled would be {:?})",
+        elapsed_time,
+        expected,
+        unthrottled
+    );
+    assert!(
+        elapsed_time <= expected + Duration::from_millis(200),
+        "Dead-time throttling overshot: elapsed {:?} vs expected {:?}",
+        elapsed_time,
+        expected
+    );
+}
+
+#[test]
+fn test_speedup_scales_the_generation_rate() {
+    // A speedup of s must deliver the same events s times sooner: the counts you
+    // would have collected by waiting s times longer on real hardware.
+    use std::time::Duration;
+
+    let pulse_distance = 1e-8;
+    let dead_time = 10e-6;
+    let speedup = 10.0;
+    let num_batches = 4;
+    let total_events = num_batches * BATCH_SIZE;
+
+    let mut sim = SimulatorBuilder::new()
+        .with_hardware(
+            HardwareBuilder::new()
+                .with_pulse_distance(pulse_distance)
+                .build(),
+        )
+        .with_rng(Pcg64Mcg::seed_from_u64(99))
+        .with_mode(SimulatorMode::Detector)
+        .with_eta(1.0)
+        .with_dead_time(dead_time)
+        .with_dark_count_rate(0.0)
+        .with_speedup(speedup)
+        .with_angles(vec![0, 32, 64, 96])
+        .with_modulator_state(ModulatorState::Random)
+        .build();
+
+    sim.initialize_session().unwrap();
+    let start_time = Instant::now();
+    for _ in 0..num_batches {
+        sim.generate_batch().unwrap();
+    }
+    let elapsed_time = start_time.elapsed();
+    sim.setup_session_end().unwrap();
+
+    // Same events as test_dead_time_throttles_generation_rate (~41 ms of simulated
+    // detector time), but handed over in a tenth of the wall clock.
+    let real_time = Duration::from_secs_f64(total_events as f64 * dead_time);
+    let expected = real_time.div_f64(speedup);
+
+    assert!(
+        elapsed_time >= expected,
+        "Speedup outran its own rate limit: elapsed {:?} < expected {:?}",
+        elapsed_time,
+        expected
+    );
+    assert!(
+        elapsed_time < real_time,
+        "Speedup of {} did not compress the clock: elapsed {:?} vs real-time {:?}",
+        speedup,
+        elapsed_time,
+        real_time
+    );
+    assert!(
+        elapsed_time <= expected + Duration::from_millis(200),
+        "Sped-up run overshot: elapsed {:?} vs expected {:?}",
+        elapsed_time,
+        expected
     );
 }
 

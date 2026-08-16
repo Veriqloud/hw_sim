@@ -15,11 +15,13 @@ fn encode_gcr(gc: u64, result_bit: u8) -> [u8; 8] {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct QkdBatch {
-    /// Hardware GC value of the first event in this batch (gc_offset + pulses_before_batch).
-    pub base_gc: u64,
-    /// Pulse-counter step between consecutive detection events (≈ 1/η, rounded).
-    /// Spacing between GC values within this batch in the GCR records.
-    pub gc_step: u64,
+    /// Hardware GC (pulse-counter) value of each detection event.
+    ///
+    /// Strictly increasing. Gaps are drawn from the detector's arrival statistics
+    /// rather than being a fixed stride, so consecutive values are separated by at
+    /// least the dead time and are exponentially distributed beyond it.
+    #[serde(with = "gc_values_serde")]
+    pub gc_values: [u64; BATCH],
     /// Index (0–3) into the angles table: encodes Alice's (basis, state) choice.
     #[serde(with = "serde_bytes")]
     pub alice_state_index: [u8; BATCH],
@@ -30,6 +32,33 @@ pub struct QkdBatch {
     pub results: BitArray<[u8; BATCH_BYTES], Lsb0>,
     /// true = decoy pulse (mu2), false = signal pulse (mu1). All false in non-decoy mode.
     pub decoy_states: BitArray<[u8; BATCH_BYTES], Lsb0>,
+    /// Simulator ground truth: true where the click was a dark count rather than a
+    /// detected photon. Never leaves the simulator — no hardware register exposes
+    /// it — but it lets tests check the dark-count statistics directly.
+    pub dark_counts: BitArray<[u8; BATCH_BYTES], Lsb0>,
+}
+
+/// `serde` has no impl for `[u64; 1024]`, so round-trip the GC values as a slice.
+mod gc_values_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use crate::BATCH;
+
+    pub(super) fn serialize<S: Serializer>(
+        values: &[u64; BATCH],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(values.iter())
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<[u64; BATCH], D::Error> {
+        let values = Vec::<u64>::deserialize(deserializer)?;
+        values.try_into().map_err(|values: Vec<u64>| {
+            serde::de::Error::invalid_length(values.len(), &"a batch of GC values")
+        })
+    }
 }
 
 impl QkdBatch {
@@ -55,14 +84,14 @@ impl QkdBatch {
             .collect()
     }
 
-    /// Encode all results as GCR records. GC values start from `self.base_gc`,
-    /// stepping by `self.gc_step` per event (≈ 1/η pulses between detections).
-    /// With `use_padding`, each record is followed by an 8-byte zero pad (hardware protocol).
+    /// Encode all results as GCR records, pairing each result with its sampled GC
+    /// value. With `use_padding`, each record is followed by an 8-byte zero pad
+    /// (hardware protocol).
     pub fn to_gcr_batch(&self, use_padding: bool) -> Vec<[u8; 8]> {
         let capacity = if use_padding { 2 * BATCH } else { BATCH };
         let mut out = Vec::with_capacity(capacity);
         for (i, result) in self.results.iter().enumerate() {
-            out.push(encode_gcr(self.base_gc + i as u64 * self.gc_step, *result as u8));
+            out.push(encode_gcr(self.gc_values[i], *result as u8));
             if use_padding {
                 out.push([0u8; 8]);
             }

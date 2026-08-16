@@ -9,11 +9,12 @@ use crate::{
     BATCH, BATCH_BYTES, BATCH_SIZE, OVERLAP_PROBABILITIES,
     errors::{HardwareError, ProtocolError, SimulationError},
     hardware::{Hardware, modes::SimulatorMode, modulator_state::ModulatorState},
-    simulation::batches::QkdBatch,
+    simulation::{batches::QkdBatch, detector::DetectorModel},
 };
 
 pub mod batches;
 pub mod builder;
+pub(crate) mod detector;
 pub mod service;
 
 #[derive(Debug, PartialEq)]
@@ -26,6 +27,11 @@ pub struct Simulator {
     pub qb_err: QberConfig,
     pub(crate) rng: Pcg64Mcg,
     pub(crate) qber_oscillation_rng: Pcg64Mcg,
+    /// Dedicated stream for the detector draws (intensity, dark counts, arrival
+    /// gaps). Kept apart from `rng` for the same reason as `qber_oscillation_rng`:
+    /// changing a detector parameter must not shift the angle and measurement
+    /// sequences that Alice and Bob correlate through.
+    pub(crate) detector_rng: Pcg64Mcg,
     pub(crate) seed: u64,
     pub simulator_mode: SimulatorMode,
     pub(crate) time_of_start: Option<Instant>,
@@ -35,51 +41,36 @@ pub struct Simulator {
     pub is_under_attack: bool,
     /// Decoy-state parameters. None means decoy mode is disabled.
     pub decoy_states: Option<DecoyStatesConfig>,
+    /// Detector dead time in seconds. 0 disables it.
+    pub dead_time: f64,
+    /// Detector dark count rate in counts per second. 0 disables it.
+    pub dark_count_rate: f64,
+    /// How much faster than real time the simulation runs. See
+    /// [`configs::backend::Configuration::speedup`].
+    pub speedup: f64,
 }
 
 impl Simulator {
-    /// Average click probability across both intensities, used as the effective
-    /// detection efficiency for rate limiting in decoy-state mode.
+    /// Detector statistics for the current configuration.
     ///
-    /// p_avg = p1·(1 − e^{−µ1·η}) + (1−p1)·(1 − e^{−µ2·η})
-    ///
-    /// Returns None when decoy mode is disabled.
-    fn decoy_effective_eta(&self) -> Option<f64> {
-        self.decoy_states
-            .as_ref()
-            .map(|ds| Self::click_rates(ds, self.eta).2)
+    /// Rebuilt per batch so a reconfigured `eta`, dead time or dark count rate
+    /// takes effect on the next batch rather than at session start.
+    fn detector_model(&self) -> DetectorModel {
+        DetectorModel::new(
+            self.eta,
+            self.hw.pulse_distance,
+            self.dead_time,
+            self.dark_count_rate,
+            self.decoy_states.as_ref(),
+        )
     }
 
-    /// Per-intensity click probabilities and their prior-weighted average.
-    ///
-    /// `eta` is the transmission: the probability that a single photon produces
-    /// a click. A coherent pulse of mean photon number µ therefore clicks with
-    /// probability `R = 1 − e^{−µ·η}`.
-    ///
-    /// Returns `(R1, R2, p1·R1 + p2·R2)`.
-    fn click_rates(ds: &DecoyStatesConfig, eta: f64) -> (f64, f64, f64) {
-        let r1 = 1.0 - (-ds.mu1 * eta).exp();
-        let r2 = 1.0 - (-ds.mu2 * eta).exp();
-        (r1, r2, ds.p1 * r1 + (1.0 - ds.p1) * r2)
-    }
-
-    /// Probability that a *detected* event was sent at intensity µ1.
-    ///
-    /// A batch is generated in click space — every event in it is a detection —
-    /// so labelling each click with the prior `p1` would give µ1 and µ2 the same
-    /// count rate. The decoy bound needs the rates to differ, so the label is
-    /// drawn from the posterior given a click:
-    ///
-    /// P(µ1 | click) = p1·R1 / (p1·R1 + p2·R2)
-    ///
-    /// This leaves the aggregate rate (and hence `decoy_effective_eta`, which is
-    /// the denominator) untouched while making nZ1:nZ2 track p1·R1 : p2·R2.
-    fn decoy_p1_given_click(ds: &DecoyStatesConfig, eta: f64) -> f64 {
-        let (r1, _, p_avg) = Self::click_rates(ds, eta);
-        if p_avg > 0.0 {
-            (ds.p1 * r1 / p_avg).clamp(0.0, 1.0)
+    /// Configured speedup, falling back to real time for non-positive values.
+    fn effective_speedup(&self) -> f64 {
+        if self.speedup > 0.0 {
+            self.speedup
         } else {
-            ds.p1
+            1.0
         }
     }
 
@@ -95,10 +86,10 @@ impl Simulator {
 
     /// Generates a single batch of correlated QKD events (bases + results).
     ///
-    /// Returns a `QkdBatch` with `base_gc = 0` and `gc_step = 1`. These are
-    /// placeholder values — callers that only need the correlation data (angles,
-    /// results, decoy states) can use this directly. For hardware-accurate GC
-    /// timestamps and rate limiting use `generate_batch()` instead.
+    /// `gc_values` come out relative to the batch — the first event sits one gap
+    /// past slot 0 rather than at the session's absolute pulse count. Callers that
+    /// only need the correlation data (angles, results, decoy states) can use this
+    /// directly; for absolute GC timestamps and rate limiting use `generate_batch()`.
     pub fn generate_correlation_batch(&mut self) -> Result<QkdBatch, ProtocolError> {
         // Ensure the simulator is in the correct state for this protocol.
         let (angles_vec, num_angles) = match &self.modulator_state {
@@ -162,19 +153,31 @@ impl Simulator {
         let mut qber_rand = [0u16; BATCH];
         self.rng.fill(&mut qber_rand);
 
-        let mut decoy_rand = [0u16; BATCH];
-        // P(µ1 | click) threshold scaled to u16::MAX — Some only when decoy mode is active.
-        // This is the posterior, not the prior p1: see `decoy_p1_given_click`.
-        let eta = self.eta;
-        let p1_threshold: Option<u16> = self.decoy_states.as_ref().map(|ds| {
-            self.rng.fill(&mut decoy_rand);
-            (Self::decoy_p1_given_click(ds, eta) * u16::MAX as f64) as u16
-        });
+        // Detector statistics: which intensity a click came from, whether it was a
+        // dark count, and how many pulse slots pass before the next one.
+        let detector = self.detector_model();
+        let decoy_enabled = self.decoy_states.is_some();
+
+        // Uniforms for the detector draws, taken from the dedicated stream and in a
+        // fixed order, so Alice's and Bob's sequences stay aligned regardless of
+        // which detector effects a given configuration enables.
+        let mut intensity_rand = [0f64; BATCH];
+        let mut dark_rand = [0f64; BATCH];
+        let mut gap_rand = [0f64; BATCH];
+        for i in 0..BATCH {
+            intensity_rand[i] = self.detector_rng.random();
+            dark_rand[i] = self.detector_rng.random();
+            // `random()` yields [0, 1); the geometric inverse needs (0, 1].
+            gap_rand[i] = 1.0 - self.detector_rng.random::<f64>();
+        }
 
         let mut alice_state_index = [0u8; BATCH];
         let mut bob_state_index = [0u8; BATCH];
         let mut results = BitArray::<[u8; BATCH_BYTES], Lsb0>::ZERO;
         let mut decoy_states = BitArray::<[u8; BATCH_BYTES], Lsb0>::ZERO;
+        let mut dark_counts = BitArray::<[u8; BATCH_BYTES], Lsb0>::ZERO;
+        let mut gc_values = [0u64; BATCH];
+        let mut slot = 0u64;
 
         for i in 0..BATCH {
             let alice_basis_index = (alice_basis_rand[i] % num_angles) as usize;
@@ -187,35 +190,60 @@ impl Simulator {
                 + 32) as u8
                 & 127;
 
-            // Determine the measurement result based on the total angle.
-            // `overlap_probabilities` holds pre-calculated cos^2 values scaled to u16::MAX.
-            // This value represents the probability of a '0' outcome.
-            let probability_of_0 = overlap_probabilities[total_angle_offset as usize];
-            let mut result = result_rand[i] > probability_of_0;
+            // Which intensity Alice sent this click at. Drawn from the posterior
+            // P(µ | click) ∝ p_µ·Q_µ, not the prior: the batch is generated in
+            // click space, so labelling by the prior would give both intensities
+            // the same count rate and destroy the decoy signal.
+            let intensity = detector.intensity_for_click(intensity_rand[i]);
 
-            // Simulate Quantum Bit Error Rate (QBER).
-            if qber_rand[i] < qber_threshold {
-                result = !result;
-            }
+            // Given the intensity, did the pulse actually arrive or did the
+            // detector fire on its own? The dim intensity is missed more often, so
+            // it collects the larger dark share — that is what lifts e_mu2 above
+            // e_mu1 and leaves a real vacuum yield for the decoy bound to find.
+            let is_dark = detector.is_dark_click(intensity, dark_rand[i]);
+
+            let result = if is_dark {
+                // A dark count knows nothing about Alice's state: the outcome is
+                // uncorrelated, which costs 50 % errors once the bases match.
+                result_rand[i] & 1 == 1
+            } else {
+                // Determine the measurement result based on the total angle.
+                // `overlap_probabilities` holds pre-calculated cos^2 values scaled to u16::MAX.
+                // This value represents the probability of a '0' outcome.
+                let probability_of_0 = overlap_probabilities[total_angle_offset as usize];
+                let mut result = result_rand[i] > probability_of_0;
+
+                // Simulate Quantum Bit Error Rate (QBER).
+                if qber_rand[i] < qber_threshold {
+                    result = !result;
+                }
+                result
+            };
 
             alice_state_index[i] = alice_basis_index as u8;
             bob_state_index[i] = bob_basis_index as u8;
             results.set(i, result);
+            dark_counts.set(i, is_dark);
 
-            if let Some(threshold) = p1_threshold {
+            if decoy_enabled {
                 // false = signal (mu1), true = decoy (mu2).
-                decoy_states.set(i, decoy_rand[i] >= threshold);
+                decoy_states.set(i, intensity == detector::Intensity::Mu2);
             }
             // In non-decoy mode decoy_states[i] stays false.
+
+            // Advance the pulse counter to this click. The gap already includes the
+            // dead time, so GC values can never land closer than the detector allows.
+            slot += detector.sample_gap(gap_rand[i]);
+            gc_values[i] = slot;
         }
 
         Ok(QkdBatch {
-            base_gc: 0,
-            gc_step: 1,
+            gc_values,
             alice_state_index,
             bob_state_index,
             results,
             decoy_states,
+            dark_counts,
         })
     }
 
@@ -238,6 +266,7 @@ impl Simulator {
         self.last_event_count = 0; // Reset event counter for the new session
         self.rng = Pcg64Mcg::seed_from_u64(self.seed); // Re-seed the RNG
         self.qber_oscillation_rng = Pcg64Mcg::seed_from_u64(self.seed); // Re-seed the oscillation RNG
+        self.detector_rng = Pcg64Mcg::seed_from_u64(self.seed); // Re-seed the detector RNG
         Ok(())
     }
 
@@ -263,38 +292,48 @@ impl Simulator {
             reason: "Simulator session not started (time_of_start is None).".to_string(),
         })?;
 
-        // How many laser pulses does one batch of BATCH_SIZE clicks consume?
-        // On average: BATCH_SIZE / effective_eta pulses.
-        // last_event_count tracks the total pulse count (= the running GC offset from
-        // session start), so it grows at the laser repetition rate, not the click rate.
-        let effective_eta = self.decoy_effective_eta().unwrap_or(self.eta);
-        let batch_pulse_count = if effective_eta > 0.0 {
-            (BATCH_SIZE as f64 / effective_eta).round() as u64
-        } else {
-            BATCH_SIZE as u64
-        };
-        // Average pulse-counter gap between two consecutive detection events.
-        let gc_step = (batch_pulse_count / BATCH_SIZE as u64).max(1);
-
-        tracing::info!("Simulator: Generating batch ({} items, {} pulses).", BATCH_SIZE, batch_pulse_count);
-
         let base_gc = self.hw.gc_offset + self.last_event_count;
-        let inner = self.generate_correlation_batch().map_err(|e| {
+        let mut batch = self.generate_correlation_batch().map_err(|e| {
             tracing::error!("generate_correlation_batch failed: {:?}", e);
             HardwareError::Other {
                 reason: format!("generate_correlation_batch failed: {}", e),
             }
         })?;
-        let batch = QkdBatch { base_gc, gc_step, ..inner };
 
-        // Advance pulse counter: next batch starts batch_pulse_count laser pulses later.
+        // The correlation batch numbers its events from the start of the batch.
+        // Shift them onto the session's running pulse counter.
+        for gc in batch.gc_values.iter_mut() {
+            *gc += base_gc;
+        }
+
+        // Pulse slots this batch consumed, measured click-to-click. Sampling the
+        // gaps rather than deriving a fixed stride means the inter-batch gap has
+        // the same distribution as the intra-batch ones — no seam at the boundary.
+        let batch_pulse_count = batch.gc_values[BATCH - 1] - base_gc;
+
+        tracing::info!(
+            "Simulator: Generating batch ({} items, {} pulses).",
+            BATCH_SIZE,
+            batch_pulse_count
+        );
+
+        // last_event_count tracks the total pulse count (= the running GC offset from
+        // session start), so it grows at the laser repetition rate, not the click rate.
         self.last_event_count += batch_pulse_count;
 
-        // Rate limiting: target_time = pulse_count × pulse_distance
-        // (equivalent to the old clicks × pulse_distance / eta, but expressed directly
-        // in pulse units now that last_event_count tracks pulses).
-        let target_duration_from_start =
-            Duration::from_secs_f64(self.last_event_count as f64 * self.hw.pulse_distance);
+        // Rate limiting: target_time = pulse_count × pulse_distance ÷ speedup.
+        // Because the pulse count now comes from the sampled gaps, the wall-clock
+        // rate picks up the dead-time suppression for free.
+        //
+        // `speedup` only compresses the clock. Dividing here is what makes a
+        // speedup of s equivalent to scaling pulse_distance and dead_time down by s
+        // and dark_count_rate up by s: every per-pulse probability is untouched, so
+        // the batches are identical to a real-time run and simply arrive s times
+        // sooner. Applying it to the detector model instead would change the
+        // statistics rather than the pace.
+        let target_duration_from_start = Duration::from_secs_f64(
+            self.last_event_count as f64 * self.hw.pulse_distance / self.effective_speedup(),
+        );
 
         if self.rate_limiting_enabled && target_duration_from_start > Duration::ZERO {
             let elapsed_since_start = time_of_start.elapsed();
@@ -319,46 +358,302 @@ impl Simulator {
 
 #[cfg(test)]
 mod tests {
+    use crate::hardware::builder::HardwareBuilder;
     use crate::simulation::builder::SimulatorBuilder;
     use crate::simulation::Simulator;
+    use crate::{BATCH_SIZE, OVERLAP_PROBABILITIES};
     use configs::backend::{DecoyStatesConfig, QberConfig};
 
-    /// A click is far more likely to have come from the brighter intensity, so the
-    /// per-click µ1 share must be the posterior p1·R1/(p1·R1+p2·R2), not the prior p1.
+    const PULSE_DISTANCE: f64 = 1e-8;
+    const DEAD_TIME: f64 = 10e-6;
+    /// 10 µs of dead time at a 10 ns pulse period.
+    const DEAD_SLOTS: u64 = 1000;
+
+    fn detector_sim(eta: f64, dark_count_rate: f64, qber: f64) -> Simulator {
+        SimulatorBuilder::new()
+            .with_hardware(
+                HardwareBuilder::new()
+                    .with_pulse_distance(PULSE_DISTANCE)
+                    .build(),
+            )
+            .with_angles(vec![0, 32, 96, 64])
+            .with_qb_err(QberConfig::Fixed { value: qber })
+            .with_eta(eta)
+            .with_dead_time(DEAD_TIME)
+            .with_dark_count_rate(dark_count_rate)
+            .with_rate_limiter(false)
+            .build()
+    }
+
+    /// Collect the GC values of `batches` consecutive batches from one session.
+    fn gc_series(sim: &mut Simulator, batches: usize) -> Vec<u64> {
+        sim.initialize_session().unwrap();
+        let mut all = Vec::with_capacity(batches * BATCH_SIZE);
+        for _ in 0..batches {
+            all.extend_from_slice(&sim.generate_batch().unwrap().gc_values);
+        }
+        all
+    }
+
+    /// No two detections may land closer than the dead time — including across the
+    /// batch boundary, where the old fixed-stride model left an artificial gap.
     #[test]
-    fn decoy_click_attribution_uses_posterior_not_prior() {
+    fn gc_values_never_violate_the_dead_time() {
+        let mut sim = detector_sim(0.1, 100.0, 0.0);
+        let gcs = gc_series(&mut sim, 8);
+
+        for window in gcs.windows(2) {
+            let gap = window[1] - window[0];
+            assert!(
+                gap > DEAD_SLOTS,
+                "gap {gap} between GC {} and {} is inside the {DEAD_SLOTS}-slot dead time",
+                window[0],
+                window[1]
+            );
+        }
+    }
+
+    /// Gaps must be exponentially spread above the dead-time floor, not a fixed
+    /// stride. The old model emitted one constant `gc_step` for a whole batch.
+    #[test]
+    fn gc_gaps_are_distributed_not_a_fixed_stride() {
+        let mut sim = detector_sim(0.01, 0.0, 0.0);
+        let gcs = gc_series(&mut sim, 4);
+
+        let gaps: Vec<u64> = gcs.windows(2).map(|w| w[1] - w[0]).collect();
+        let distinct = gaps.iter().collect::<std::collections::HashSet<_>>().len();
+        assert!(
+            distinct > 100,
+            "only {distinct} distinct gaps: the arrival process is not being sampled"
+        );
+
+        // Mean gap is dead_slots + 1/p, with p the per-slot click probability.
+        let mean = gaps.iter().sum::<u64>() as f64 / gaps.len() as f64;
+        let expected = DEAD_SLOTS as f64 + 1.0 / 0.01;
+        assert!(
+            (mean / expected - 1.0).abs() < 0.05,
+            "mean gap {mean} deviates from the expected {expected}"
+        );
+    }
+
+    /// However bright the source, the detector cannot count faster than 1/dead_time.
+    #[test]
+    fn count_rate_saturates_at_the_dead_time_limit() {
+        // eta = 1: every live slot would click if the detector were free.
+        let mut sim = detector_sim(1.0, 0.0, 0.0);
+        let gcs = gc_series(&mut sim, 4);
+
+        let span_seconds = (gcs[gcs.len() - 1] - gcs[0]) as f64 * PULSE_DISTANCE;
+        let rate = (gcs.len() - 1) as f64 / span_seconds;
+        let saturation = 1.0 / DEAD_TIME;
+
+        assert!(
+            (rate / saturation - 1.0).abs() < 0.01,
+            "rate {rate} cps should saturate at {saturation} cps"
+        );
+    }
+
+    /// Dark counts must show up at the rate the configuration asks for. The share of
+    /// clicks that are dark is d·(1−R)/Q per live slot, with d = rate × pulse period.
+    #[test]
+    fn dark_counts_appear_at_the_configured_rate() {
+        let eta = 1e-3;
+        // 1 Mcps of darks against a 1e-3 signal click probability: a large but
+        // representative share, big enough to measure over a few batches.
+        let dark_count_rate = 1e6;
+        let mut sim = detector_sim(eta, dark_count_rate, 0.0);
+
+        sim.initialize_session().unwrap();
+        let (mut dark, mut total) = (0usize, 0usize);
+        for _ in 0..8 {
+            let batch = sim.generate_batch().unwrap();
+            dark += batch.dark_counts.count_ones();
+            total += BATCH_SIZE;
+        }
+
+        let d = dark_count_rate * PULSE_DISTANCE;
+        let q = eta + d - eta * d;
+        let expected = d * (1.0 - eta) / q;
+        let observed = dark as f64 / total as f64;
+
+        assert!(
+            (observed - expected).abs() < 0.02,
+            "dark share {observed} deviates from the expected {expected}"
+        );
+    }
+
+    /// A dark count fires without knowing Alice's state, so on a correlated angle
+    /// pair it is wrong half the time. With QBER configured to zero, every sifted
+    /// error must therefore be a dark count, and the error rate must be half the
+    /// dark share.
+    #[test]
+    fn dark_counts_are_the_only_error_source_at_zero_qber() {
+        let eta = 1e-3;
+        let dark_count_rate = 1e6;
+        let mut sim = detector_sim(eta, dark_count_rate, 0.0);
+        let angles = sim.angles.clone();
+
+        sim.initialize_session().unwrap();
+        let (mut sifted, mut errors, mut dark_sifted) = (0usize, 0usize, 0usize);
+        for _ in 0..8 {
+            let batch = sim.generate_batch().unwrap();
+            for i in 0..BATCH_SIZE {
+                let a = angles[batch.alice_state_index[i] as usize] as u32;
+                let b = angles[batch.bob_state_index[i] as usize] as u32;
+                let offset = ((a + b + 32) as u8 & 127) as usize;
+
+                // Correlated pairs are the ones with a deterministic outcome.
+                let expected = match OVERLAP_PROBABILITIES[offset] {
+                    0 => true,
+                    u16::MAX => false,
+                    _ => continue,
+                };
+
+                sifted += 1;
+                if batch.dark_counts[i] {
+                    dark_sifted += 1;
+                }
+                if batch.results[i] != expected {
+                    assert!(
+                        batch.dark_counts[i],
+                        "a photon detection erred at zero configured QBER"
+                    );
+                    errors += 1;
+                }
+            }
+        }
+
+        let qber = errors as f64 / sifted as f64;
+        let expected_qber = 0.5 * dark_sifted as f64 / sifted as f64;
+        assert!(
+            (qber - expected_qber).abs() < 0.02,
+            "sifted QBER {qber} should be half the dark share {expected_qber}"
+        );
+    }
+
+    /// The dim intensity is missed more often, so it collects proportionally more
+    /// dark counts and ends up with the higher error rate. That gap is the physics
+    /// the decoy bound exists to exploit, and the old model could not produce it.
+    #[test]
+    fn decoy_dim_intensity_carries_the_higher_error_rate() {
         let ds = DecoyStatesConfig {
             mu1: 0.5,
             mu2: 0.1,
             p1: 0.7,
         };
-        let eta = 0.002;
+        let eta = 1e-3;
+        // Chosen so the per-slot dark probability sits between R2 and R1: both
+        // intensities then collect a measurable, and clearly different, dark share.
+        let dark_count_rate = 3e4;
+        let mut sim = SimulatorBuilder::new()
+            .with_hardware(
+                HardwareBuilder::new()
+                    .with_pulse_distance(PULSE_DISTANCE)
+                    .build(),
+            )
+            .with_angles(vec![0, 32, 96, 64])
+            .with_qb_err(QberConfig::Fixed { value: 0.0 })
+            .with_eta(eta)
+            .with_dead_time(DEAD_TIME)
+            .with_dark_count_rate(dark_count_rate)
+            .with_decoy_states(Some(ds.clone()))
+            .with_rate_limiter(false)
+            .build();
 
-        let (r1, r2, p_avg) = Simulator::click_rates(&ds, eta);
-        assert!(r1 > r2, "brighter intensity must click more often");
-        assert!((p_avg - (ds.p1 * r1 + (1.0 - ds.p1) * r2)).abs() < 1e-15);
+        sim.initialize_session().unwrap();
+        // [mu1, mu2] tallies of clicks and of dark clicks.
+        let (mut clicks, mut dark) = ([0usize; 2], [0usize; 2]);
+        for _ in 0..8 {
+            let batch = sim.generate_batch().unwrap();
+            for i in 0..BATCH_SIZE {
+                let slot = batch.decoy_states[i] as usize;
+                clicks[slot] += 1;
+                if batch.dark_counts[i] {
+                    dark[slot] += 1;
+                }
+            }
+        }
 
-        let posterior = Simulator::decoy_p1_given_click(&ds, eta);
+        let share = |k: usize| dark[k] as f64 / clicks[k] as f64;
         assert!(
-            posterior > ds.p1,
-            "posterior {posterior} must exceed prior {} once µ2 clicks less",
-            ds.p1
+            share(1) > share(0) + 0.2,
+            "mu2 dark share {} must clearly exceed mu1's {}",
+            share(1),
+            share(0)
         );
-        assert!((posterior - ds.p1 * r1 / p_avg).abs() < 1e-12);
+
+        // Counts must still split as p_mu·Q_mu, now with the dark counts folded in.
+        let d = dark_count_rate * PULSE_DISTANCE;
+        let gain = |mu: f64| {
+            let r = 1.0 - (-mu * eta).exp();
+            r + d - r * d
+        };
+        let (q1, q2) = (gain(ds.mu1), gain(ds.mu2));
+        let expected = ds.p1 * q1 / (ds.p1 * q1 + (1.0 - ds.p1) * q2);
+        let observed = clicks[0] as f64 / (clicks[0] + clicks[1]) as f64;
+        assert!(
+            (observed - expected).abs() < 0.02,
+            "mu1 click share {observed} deviates from the expected {expected}"
+        );
     }
 
-    /// With equal intensities the two are indistinguishable, so the posterior
-    /// collapses back onto the prior.
+    /// A speedup must change only the pace, never the physics: the same seed has to
+    /// produce byte-identical batches at any speedup, so a sped-up session is
+    /// exactly the data a real-time session would have yielded given more time.
     #[test]
-    fn decoy_click_attribution_collapses_to_prior_for_equal_intensities() {
-        let ds = DecoyStatesConfig {
-            mu1: 0.3,
-            mu2: 0.3,
-            p1: 0.7,
+    fn speedup_leaves_the_generated_data_identical() {
+        let batches_at = |speedup: f64| {
+            let mut sim = SimulatorBuilder::new()
+                .with_hardware(
+                    HardwareBuilder::new()
+                        .with_pulse_distance(PULSE_DISTANCE)
+                        .build(),
+                )
+                .with_angles(vec![0, 32, 96, 64])
+                .with_qb_err(QberConfig::Fixed { value: 0.05 })
+                .with_eta(0.01)
+                .with_dead_time(DEAD_TIME)
+                .with_dark_count_rate(1e5)
+                .with_speedup(speedup)
+                .with_rate_limiter(false)
+                .build();
+
+            sim.initialize_session().unwrap();
+            (0..4)
+                .map(|_| sim.generate_batch().unwrap())
+                .collect::<Vec<_>>()
         };
 
-        let posterior = Simulator::decoy_p1_given_click(&ds, 0.01);
-        assert!((posterior - ds.p1).abs() < 1e-12);
+        let real_time = batches_at(1.0);
+        let fast = batches_at(100.0);
+
+        for (slow, quick) in real_time.iter().zip(fast.iter()) {
+            assert_eq!(slow.gc_values, quick.gc_values, "GC values must not move");
+            assert_eq!(slow.results, quick.results);
+            assert_eq!(slow.alice_state_index, quick.alice_state_index);
+            assert_eq!(slow.bob_state_index, quick.bob_state_index);
+            assert_eq!(slow.decoy_states, quick.decoy_states);
+            assert_eq!(slow.dark_counts, quick.dark_counts);
+        }
+    }
+
+    /// Zeroing both detector effects reproduces the previous loss-only behaviour:
+    /// a constant stride of 1/eta pulses between clicks.
+    #[test]
+    fn disabled_detector_effects_leave_a_plain_thinned_stream() {
+        let mut sim = detector_sim(0.5, 0.0, 0.0);
+        sim.dead_time = 0.0;
+        let gcs = gc_series(&mut sim, 2);
+
+        for window in gcs.windows(2) {
+            assert!(window[1] > window[0], "GC values must strictly increase");
+        }
+
+        let mean = (gcs[gcs.len() - 1] - gcs[0]) as f64 / (gcs.len() - 1) as f64;
+        assert!(
+            (mean - 2.0).abs() < 0.1,
+            "mean gap {mean} should be 1/eta = 2 slots"
+        );
     }
 
     #[test]

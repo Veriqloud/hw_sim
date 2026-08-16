@@ -6,7 +6,10 @@
         "seed": 42,
         "eta": 0.1,
         "qberr": 0.02,
-        "pulse_distance": 1e-8
+        "pulse_distance": 1e-8,
+        "dead_time": 10e-6,
+        "dark_count_rate": 100.0,
+        "speedup": 1.0
     },
     "ipc_config": {
         "command_file_path": "path as str",
