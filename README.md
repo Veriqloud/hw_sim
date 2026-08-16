@@ -142,9 +142,23 @@ sooner. Use it to reach a decoy-state or finite-key sample size without waiting
 out the detector's real 100 kcps ceiling. Values below `1.0` slow the simulation
 down instead.
 
-Speedup is bounded by how fast the host can generate batches; past that point the
-rate limiter stops sleeping and the simulation simply runs flat out, below the
-requested factor.
+**Choosing a value.** The binding limit is whatever consumes the simulator's
+output, not the simulator itself. Standalone, `hw_sim` sustains ~11 Mcps on a
+modest 2-core box — over 100x the count rate of a typical configuration. In the
+full stack the node's postprocessing consumes roughly 100x less than that, and it
+is what sets the ceiling.
+
+That matters because overrunning the consumer does *not* degrade gracefully: the
+simulator keeps producing, the FIFOs stay full, and the node stalls without
+producing key rather than simply running slower. The shipped configs use `2.0`,
+which leaves headroom against a node consuming a few times real time. Raise it
+only after measuring the whole pipeline — a benchmark of `hw_sim` alone will
+overstate the safe value by two orders of magnitude.
+
+Below the ceiling the rate limiter tracks the requested factor exactly. It
+schedules against the session start rather than per batch, so a transient stall
+is repaid in full afterwards, at a rate equal to the spare capacity — another
+reason to leave headroom rather than run near the limit.
 
 
 ### Example
