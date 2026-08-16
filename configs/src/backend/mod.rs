@@ -52,6 +52,9 @@ pub struct DecoyStatesConfig {
     pub p1: f64,
 }
 
+/// Single-photon transmission of the channel.
+pub const DEFAULT_ETA: f64 = 0.01;
+
 /// Detector dead time in seconds. 10 µs is typical for a free-running InGaAs SPAD
 /// and caps the sustainable count rate at 1/dead_time = 100 kcps.
 pub const DEFAULT_DEAD_TIME: f64 = 10e-6;
@@ -115,7 +118,7 @@ impl Default for Configuration {
         Self {
             angles: vec![0, 32, 64, 96],
             seed: 42,
-            eta: 1.,
+            eta: DEFAULT_ETA,
             qberr: QberConfig::default(),
             pulse_distance: 1e-8,
             dead_time: DEFAULT_DEAD_TIME,

@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use configs::backend::{
     Configuration, DecoyStatesConfig, QberConfig, DEFAULT_DARK_COUNT_RATE, DEFAULT_DEAD_TIME,
-    DEFAULT_SPEEDUP,
+    DEFAULT_ETA, DEFAULT_SPEEDUP,
 };
 
 use crate::{
@@ -163,10 +163,11 @@ impl SimulatorBuilder {
 impl Default for SimulatorBuilder {
     fn default() -> Self {
         SimulatorBuilder {
-            // A lossless channel, matching `configs::backend::Configuration::default()`.
+            // Shared with `configs::backend::Configuration::default()` so a builder
+            // used without `with_eta` matches a config file that omits it.
             // `f64::default()` would be 0.0, i.e. a fully opaque channel in which every
-            // click is a dark count — never what a caller that omits `with_eta` means.
-            eta: 1.0,
+            // click is a dark count — never what such a caller means.
+            eta: DEFAULT_ETA,
             hw: Default::default(),
             modulator_state: Default::default(),
             angles: Default::default(),
