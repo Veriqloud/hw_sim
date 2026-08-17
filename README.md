@@ -10,6 +10,9 @@
 >
 > Changes made here that are not yet upstream:
 > - decoy click rates follow the per-pulse intensity (`P(mu1 | click)` posterior)
+> - the echoed GC batch is read in one bulk `read_exact` rather than one 16-byte
+>   `read_exact` per click, and the record count comes from the batch being
+>   handshaked instead of `BATCH_SIZE`
 
 This project contains a simulator of the VeriQloud QKD hardware, along with a controller to manage it for test purposes.
 The simulator mimics a quantum key distribution protocol between Alice (the source) and Bob (the detector). In this simulator, no communication is used to have the expected correlation but instead a preshared seed. This simulator is not intended to be used in any production environment, and only used for test and debug purposes.
@@ -142,18 +145,41 @@ sooner. Use it to reach a decoy-state or finite-key sample size without waiting
 out the detector's real 100 kcps ceiling. Values below `1.0` slow the simulation
 down instead.
 
-**Choosing a value.** The binding limit is whatever consumes the simulator's
-output, not the simulator itself. Standalone, `hw_sim` sustains ~11 Mcps on a
-modest 2-core box — over 100x the count rate of a typical configuration. In the
-full stack the node's postprocessing consumes roughly 100x less than that, and it
-is what sets the ceiling.
+**Choosing a value.** The binding limit is the stack, not the simulator's physics.
+Standalone, generation sustains ~8 Mcps on a modest 2-core box at the one-decoy
+operating point measured below — hundreds of times the count rate of a typical
+configuration — but that number says almost nothing about a stack run, because
+what binds a stack run is the per-batch IPC round trip and the node's
+postprocessing.
 
-That matters because overrunning the consumer does *not* degrade gracefully: the
-simulator keeps producing, the FIFOs stay full, and the node stalls without
-producing key rather than simply running slower. The shipped configs use `2.0`,
-which leaves headroom against a node consuming a few times real time. Raise it
-only after measuring the whole pipeline — a benchmark of `hw_sim` alone will
-overstate the safe value by two orders of magnitude.
+Measured end to end on a 4-thread 2.3 GHz box (`hw_sim` + `gc` + `kms` + `node`,
+both players, one-decoy, 1e6 `key_size_per_round`, QBER 3.5%):
+
+| | count rate | vs real time |
+| --- | --- | --- |
+| ceiling | ~1.28 Mcps | 46x |
+| largest `speedup` still tracked exactly | ~1.23 Mcps | 44x |
+
+**The ceiling is a count rate, so it is not a speedup.** Divide it by the count
+rate your configuration actually produces: that rig runs at 27.9 kcps, hence 46x,
+but the shipped `hw_sim_config` (89 kcps) reaches only ~14x and
+`hw_sim_decoy_config` (76 kcps) ~17x on the same machine. A `speedup` that is safe
+for one operating point will overrun another.
+
+At the ceiling the node's postprocessing is what saturates — a 93% duty cycle,
+1.45 s per round of 2.0M counts. It is worth knowing where that ceiling has been
+before: the GC echo the simulator blocks on used to be read one 16-byte record per
+*click*, and that one syscall per detection, not any part of the physics or the
+postprocessing, capped the whole stack at 505 kcps (18x) until it was made a
+single bulk read.
+
+Overrunning the consumer does *not* degrade gracefully: the simulator keeps
+producing, the FIFOs stay full, and the node stalls without producing key rather
+than simply running slower. So leave headroom rather than configuring the measured
+edge, and re-measure the pipeline after changing the operating point — a benchmark
+of `hw_sim` alone overstates the safe value by orders of magnitude. The shipped
+configs use `2.0`, which is well inside the headroom above at any of these
+operating points.
 
 Below the ceiling the rate limiter tracks the requested factor exactly. It
 schedules against the session start rather than per batch, so a transient stall
