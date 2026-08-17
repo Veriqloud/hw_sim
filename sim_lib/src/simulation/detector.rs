@@ -4,10 +4,19 @@
 //! so the channel and detector are not modelled by discarding events but by
 //! deciding how many laser pulses pass between two consecutive clicks and what
 //! each click was caused by. [`DetectorModel`] holds everything needed for that:
-//! the per-slot click probability, the dead-time floor on the gap, and the
-//! posteriors used to label a click with its intensity and its origin.
+//! the per-slot click probability, the dead-time floor on the gap, the posteriors
+//! used to label a click with its intensity and its origin, and the software gate
+//! that decides whether the click is reported at all.
 
 use configs::backend::{AfterpulseComponent, DecoyStatesConfig, MAX_AFTERPULSE_COMPONENTS};
+use rand::RngExt;
+use rand_pcg::Pcg64Mcg;
+
+/// Acceptance of an unfiltered detector: the software gate spans the whole hardware
+/// gate, so nothing is rejected. What [`DetectorModel::new`] starts from — the
+/// configuration's own default is a separate question, see
+/// [`configs::backend::DEFAULT_SOFTWARE_FILTER`].
+const UNFILTERED: f64 = 1.0;
 
 /// Which intensity a click was sent at. Indexes into [`DetectorModel::dark_given_click`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +83,8 @@ pub(crate) struct DetectorModel {
     /// Exponential components of the afterpulse hazard; `afterpulse_len` are live.
     afterpulse: [AfterpulseTerm; MAX_AFTERPULSE_COMPONENTS],
     afterpulse_len: usize,
+    /// Software-filter acceptance `f`. See [`DetectorModel::with_software_filter`].
+    software_filter: f64,
     /// `P(click came from a dark count alone | click, µ)`, indexed by [`Intensity`].
     ///
     /// This depends on the intensity: a dim pulse is more often missed, so a
@@ -174,8 +185,31 @@ impl DetectorModel {
             p1_prior: decoy.map_or(1.0, |ds| ds.p1),
             afterpulse: terms,
             afterpulse_len,
+            software_filter: UNFILTERED,
             dark_given_click,
         }
+    }
+
+    /// Sets the software-filter acceptance `f`, the fraction of the hardware gate
+    /// window the software gate keeps. `1.0` — the value [`DetectorModel::new`]
+    /// starts from — keeps the whole window, i.e. no filtering.
+    ///
+    /// The gate is a hardware window one pulse period wide; the signal pulse is
+    /// temporally narrow and sits at its peak, whereas dark counts and afterpulses
+    /// are flat in time across it. Accepting only a narrow software window around
+    /// the signal therefore keeps every photon detection and only the fraction `f`
+    /// of the background — the lever that divides the afterpulse and dark-count
+    /// contributions to the QBER by `f`.
+    ///
+    /// Values outside `[0, 1]` are clamped, and a non-finite one falls back to no
+    /// filtering rather than rejecting every click.
+    pub(crate) fn with_software_filter(mut self, software_filter: f64) -> Self {
+        self.software_filter = if software_filter.is_finite() {
+            software_filter.clamp(0.0, 1.0)
+        } else {
+            UNFILTERED
+        };
+        self
     }
 
     /// Expected afterpulses per armed cycle, `Σᵢ Cᵢ`.
@@ -310,6 +344,61 @@ impl DetectorModel {
     /// cause and is neither a dark count nor a detected photon.
     pub(crate) fn is_dark_click(&self, intensity: Intensity, u: f64) -> bool {
         u < self.dark_given_click[intensity as usize]
+    }
+
+    /// Whether a click survives the software gate, given `u` uniform on `[0, 1)`.
+    ///
+    /// `noise` is true for a click no photon of Alice's caused — a dark count or an
+    /// afterpulse. Those are uniform over the hardware gate, so they pass with
+    /// probability `f`; a photon detection is inside the software gate by
+    /// construction and always passes.
+    ///
+    /// Rejection is a *reporting* decision, not a detector one. The avalanche
+    /// happened: the rejected click still blanks the detector for its dead time and
+    /// still leaves an afterpulse tail behind, so filtering costs count rate as
+    /// well as removing errors.
+    pub(crate) fn passes_software_filter(&self, noise: bool, u: f64) -> bool {
+        !noise || u < self.software_filter
+    }
+}
+
+/// One candidate click's worth of detector uniforms, drawn in a fixed order.
+///
+/// Every candidate consumes the same draws in the same order whether or not the
+/// configuration enables afterpulsing or software filtering, and whether or not it
+/// ends up being reported. That is what keeps Alice's and Bob's detector streams
+/// aligned across configuration changes.
+pub(crate) struct ClickDraws {
+    /// Labels the click with the intensity Alice sent it at.
+    pub intensity: f64,
+    /// Decides whether an uncorrelated click was a dark count.
+    pub dark: f64,
+    /// Drives the uncorrelated hazard's geometric inverse; on `(0, 1]`.
+    pub gap: f64,
+    /// One exponential draw per afterpulse component; on `(0, 1]`.
+    pub afterpulse: [f64; MAX_AFTERPULSE_COMPONENTS],
+    /// Decides whether a noise click falls inside the software gate; on `[0, 1)`,
+    /// so `f = 1` accepts every click.
+    pub filter: f64,
+}
+
+impl ClickDraws {
+    pub(crate) fn sample(rng: &mut Pcg64Mcg) -> Self {
+        let intensity = rng.random();
+        let dark = rng.random();
+        // `random()` yields [0, 1); the geometric and exponential inverses need (0, 1].
+        let gap = 1.0 - rng.random::<f64>();
+        let mut afterpulse = [0f64; MAX_AFTERPULSE_COMPONENTS];
+        for u in afterpulse.iter_mut() {
+            *u = 1.0 - rng.random::<f64>();
+        }
+        Self {
+            intensity,
+            dark,
+            gap,
+            afterpulse,
+            filter: rng.random(),
+        }
     }
 }
 
@@ -664,6 +753,52 @@ mod tests {
         let u = DS.p1 + 1e-9;
         assert_eq!(model.intensity_for_click(true, u), Intensity::Mu2);
         assert_eq!(model.intensity_for_click(false, u), Intensity::Mu1);
+    }
+
+    /// The software gate keeps every photon detection and only the fraction `f` of
+    /// the background, which is flat across the hardware gate.
+    #[test]
+    fn software_filter_keeps_the_signal_and_thins_the_noise() {
+        let model = reference_detector().with_software_filter(0.25);
+
+        for u in [0.0, 0.2499, 0.25, 0.9999] {
+            assert!(
+                model.passes_software_filter(false, u),
+                "a photon detection is inside the software gate by construction"
+            );
+        }
+        assert!(model.passes_software_filter(true, 0.2499));
+        assert!(!model.passes_software_filter(true, 0.25));
+        assert!(!model.passes_software_filter(true, 0.9999));
+    }
+
+    /// `f = 1` is the unfiltered detector, and it has to accept the whole `[0, 1)`
+    /// range of the draw — otherwise leaving the filter unconfigured would quietly
+    /// discard a sliver of the background.
+    #[test]
+    fn unfiltered_acceptance_keeps_every_click() {
+        let default = reference_detector();
+        let explicit = reference_detector().with_software_filter(1.0);
+
+        for u in [0.0, 0.5, 1.0 - f64::EPSILON / 2.0] {
+            assert!(default.passes_software_filter(true, u));
+            assert!(explicit.passes_software_filter(true, u));
+        }
+    }
+
+    /// An acceptance outside `[0, 1]` is clamped, and a non-finite one falls back to
+    /// no filtering — a `NaN` comparison would otherwise reject every click and
+    /// leave the detector mute.
+    #[test]
+    fn out_of_range_acceptance_is_clamped() {
+        let at = |f: f64| reference_detector().with_software_filter(f);
+
+        assert!(at(2.0).passes_software_filter(true, 0.9999));
+        assert!(!at(-1.0).passes_software_filter(true, 0.0));
+        assert!(at(f64::NAN).passes_software_filter(true, 0.9999));
+        // f = 0 is a real setting, not a disabled one: it rejects all background.
+        assert!(!at(0.0).passes_software_filter(true, 0.0));
+        assert!(at(0.0).passes_software_filter(false, 0.9999));
     }
 
     /// Disabled detector effects reduce to the previous loss-only behaviour.

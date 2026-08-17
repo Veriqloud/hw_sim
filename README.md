@@ -56,16 +56,18 @@ sources on purpose:
 
 #### Detector model
 
-Four `backend_config` parameters describe the single-photon detector and the
+Five `backend_config` parameters describe the single-photon detector and the
 pace it runs at. They apply identically in both source modes. All are optional
 and fall back to the defaults below, so configuration files written before they
-existed keep loading unchanged.
+existed keep loading — note that `software_filter` then applies its default
+quarter-width gate, which does change their statistics.
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
 | `dead_time` | `10e-6` (10 µs) | Seconds the detector stays blind after a click. `0.0` disables it. |
-| `dark_count_rate` | `100.0` | Dark counts per second. `0.0` disables them. |
-| `afterpulse` | `[]` | Exponential components of the afterpulse hazard. Empty disables it; the shipped files set the measured ones. |
+| `dark_count_rate` | `100.0` | Dark counts per second, over the full gate. `0.0` disables them. |
+| `afterpulse` | `[]` | Exponential components of the afterpulse hazard, over the full gate. Empty disables it; the shipped files set the measured ones. |
+| `software_filter` | `0.25` | Fraction of the gate window the software gate keeps. `1.0` disables filtering. |
 | `speedup` | `1.0` | How much faster than real time the simulation runs. |
 
 **Dead time** puts a hard floor under the gap between two detections, so the GC
@@ -112,7 +114,9 @@ lever against them: the expected afterpulses per armed cycle fall 0.46 → 0.21 
 0.095 at 4.19, 10 and 20 µs of hold-off, at the cost of the saturated count rate.
 
 How much they actually cost depends on the operating point, because an
-afterpulse only shows up when it beats the illumination to the next gate:
+afterpulse only shows up when it beats the illumination to the next gate. Measured
+with the software filter off (`"software_filter": 1.0`), so these are the raw
+afterpulse numbers the filter below then works on:
 
 | Operating point | afterpulse share of clicks | count rate | QBER floor |
 | --- | --- | --- | --- |
@@ -134,6 +138,48 @@ differ in one way that matters for decoy analysis: an afterpulse is caused by an
 click posterior. Afterpulsing is therefore a background common to both
 intensities — it inflates the apparent vacuum yield instead of corrupting the
 photon-number structure the decoy bound rests on.
+
+**The software filter** is Bob's timing cut, and the lever against everything in
+the two paragraphs above. The hardware gate is a full pulse period wide, but the
+signal pulse is temporally narrow and sits at the gate peak, whereas dark counts
+and afterpulses are flat in time across the whole gate. Accepting only a narrow
+window around the signal therefore keeps every photon detection and throws away
+all but a fraction `f` of the background:
+
+```json
+"software_filter": 0.25
+```
+
+Everything else stays as measured. `dark_count_rate` and the `afterpulse`
+amplitudes are referenced to the *full* gate — that is how the reference detector
+was characterised, in wide gates with no filter — and `f` is applied on top of
+them rather than folded into them, so the two sets of numbers stay independent.
+
+Filtering is not free, because a rejected click still *happened*: the avalanche
+blanked the detector for its full dead time and left its own afterpulse tail
+behind. It is simply never reported. So each reported click costs one candidate
+click per acceptance probability `1 − (1−f)·(noise share)`, and the count rate
+falls by exactly that factor:
+
+| Operating point | afterpulse share | count rate (vs `f = 1`) | QBER floor |
+| --- | --- | --- | --- |
+| detector's own point (4.19 µs, µη = 6e-5), `f = 1` | 45 % | 8.5 kcps | 22 % |
+| the same at `f = 0.25` | 17 % | 5.6 kcps (0.66×) | 8 % |
+| shipped `hw_sim_config` at `f = 0.25` | 0.7 % | 87 kcps (0.98×) | 0.3 % |
+| shipped `hw_sim_decoy_config` at `f = 0.25` | 1.5 % | 73 kcps (0.96×) | 0.7 % |
+
+The first two rows are why the parameter exists, and why `0.25` is the default: at
+the detector's own operating point afterpulsing alone puts a 22 % floor under the
+QBER, far above the ~11 % BB84 limit, and a quarter-width software gate is what
+brings it under, at the cost of a third of the counts. It is not an optional
+refinement for this detector — a real deployment filters, so the simulator does
+too. At the shipped operating points the background is small to begin with, so the
+same setting costs only 2–4 % of the rate and takes the QBER floor down with it.
+
+Set `"software_filter": 1.0` to switch filtering off, e.g. to see the raw detector
+statistics or to reproduce runs from before the parameter existed. `f = 0.0` is
+legal too and means a perfect filter: every dark count and afterpulse is rejected,
+and only photon detections are reported.
 
 **Speedup** compresses the clock. `"speedup": 10.0` delivers in one second what
 the hardware would take ten seconds to produce, so a session of a given wall-clock
@@ -162,8 +208,8 @@ both players, one-decoy, 1e6 `key_size_per_round`, QBER 3.5%):
 
 **The ceiling is a count rate, so it is not a speedup.** Divide it by the count
 rate your configuration actually produces: that rig runs at 27.9 kcps, hence 46x,
-but the shipped `hw_sim_config` (89 kcps) reaches only ~14x and
-`hw_sim_decoy_config` (76 kcps) ~17x on the same machine. A `speedup` that is safe
+but the shipped `hw_sim_config` (87 kcps) reaches only ~15x and
+`hw_sim_decoy_config` (73 kcps) ~17x on the same machine. A `speedup` that is safe
 for one operating point will overrun another.
 
 At the ceiling the node's postprocessing is what saturates — a 93% duty cycle,

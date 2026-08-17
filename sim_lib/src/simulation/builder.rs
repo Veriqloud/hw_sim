@@ -3,8 +3,8 @@ use rand_pcg::Pcg64Mcg;
 use std::time::Instant;
 
 use configs::backend::{
-    AfterpulseComponent, Configuration, DecoyStatesConfig, QberConfig, DEFAULT_DARK_COUNT_RATE,
-    DEFAULT_DEAD_TIME, DEFAULT_ETA, DEFAULT_SPEEDUP,
+    AfterpulseComponent, Configuration, DEFAULT_DARK_COUNT_RATE, DEFAULT_DEAD_TIME, DEFAULT_ETA,
+    DEFAULT_SOFTWARE_FILTER, DEFAULT_SPEEDUP, DecoyStatesConfig, QberConfig,
 };
 
 use crate::{
@@ -29,6 +29,7 @@ pub struct SimulatorBuilder {
     pub decoy_states: Option<DecoyStatesConfig>,
     pub dead_time: f64,
     pub dark_count_rate: f64,
+    pub software_filter: f64,
     pub afterpulse: Vec<AfterpulseComponent>,
     pub speedup: f64,
 }
@@ -53,6 +54,7 @@ impl SimulatorBuilder {
             .with_decoy_states(conf.decoy_states.clone())
             .with_dead_time(conf.dead_time)
             .with_dark_count_rate(conf.dark_count_rate)
+            .with_software_filter(conf.software_filter)
             .with_afterpulse(conf.afterpulse.clone())
             .with_speedup(conf.speedup)
             .build()
@@ -79,6 +81,7 @@ impl SimulatorBuilder {
             decoy_states: self.decoy_states.clone(),
             dead_time: self.dead_time,
             dark_count_rate: self.dark_count_rate,
+            software_filter: self.software_filter,
             afterpulse: self.afterpulse.to_owned(),
             speedup: self.speedup,
         }
@@ -156,6 +159,13 @@ impl SimulatorBuilder {
         self
     }
 
+    /// Software-filter acceptance: the fraction of the hardware gate window the
+    /// software gate keeps. 1.0 keeps all of it, i.e. no filtering.
+    pub fn with_software_filter(&mut self, software_filter: f64) -> &mut Self {
+        self.software_filter = software_filter;
+        self
+    }
+
     /// Exponential components of the detector's afterpulse hazard. An empty list
     /// disables afterpulsing; `configs::backend::reference_afterpulse()` holds the
     /// measured parameters of the AUREA detector.
@@ -192,6 +202,7 @@ impl Default for SimulatorBuilder {
             decoy_states: None,
             dead_time: DEFAULT_DEAD_TIME,
             dark_count_rate: DEFAULT_DARK_COUNT_RATE,
+            software_filter: DEFAULT_SOFTWARE_FILTER,
             // Off by default: afterpulsing is a property of a specific detector,
             // and there is no generic value that is better than none.
             afterpulse: Vec::new(),
@@ -213,7 +224,7 @@ pub mod tests {
         simulation::{Simulator, builder::SimulatorBuilder},
     };
 
-    use configs::backend::QberConfig;
+    use configs::backend::{DEFAULT_SOFTWARE_FILTER, QberConfig};
 
     #[test]
     fn test_builder() {
@@ -260,6 +271,7 @@ pub mod tests {
                 decoy_states: None,
                 dead_time: 10e-6,
                 dark_count_rate: 100.,
+                software_filter: DEFAULT_SOFTWARE_FILTER,
                 afterpulse: Vec::new(),
                 speedup: 4.,
             },

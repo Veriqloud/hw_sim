@@ -16,6 +16,7 @@
       { "tau": 3.5183e-6, "p_ap": 1.2543 },
       { "tau": 1.73944e-5, "p_ap": 0.30703 }
     ],
+    "software_filter": 0.25,
     "speedup": 2.0,
     "decoy_states": {
       "mu1": 0.5,

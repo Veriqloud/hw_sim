@@ -1,6 +1,4 @@
-use configs::backend::{
-    AfterpulseComponent, DecoyStatesConfig, MAX_AFTERPULSE_COMPONENTS, QberConfig,
-};
+use configs::backend::{AfterpulseComponent, DecoyStatesConfig, QberConfig};
 use rand::{RngExt, SeedableRng};
 use rand_pcg::Pcg64Mcg;
 use std::time::{Duration, Instant};
@@ -11,13 +9,26 @@ use crate::{
     BATCH, BATCH_BYTES, BATCH_SIZE, OVERLAP_PROBABILITIES,
     errors::{HardwareError, ProtocolError, SimulationError},
     hardware::{Hardware, modes::SimulatorMode, modulator_state::ModulatorState},
-    simulation::{batches::QkdBatch, detector::DetectorModel},
+    simulation::{
+        batches::QkdBatch,
+        detector::{ClickDraws, DetectorModel},
+    },
 };
 
 pub mod batches;
 pub mod builder;
 pub(crate) mod detector;
 pub mod service;
+
+/// Clicks the software filter may reject in a row before one is reported anyway.
+///
+/// At any usable acceptance the expected number of candidate clicks per reported
+/// one is `1/P(accept)`, barely above one — 1.5 even at the reference detector's
+/// 45 % afterpulse share and `f = 0.25`. Hitting this cap means `P(accept)` is
+/// essentially zero: `f` at or near zero with an illumination too dim to click on
+/// its own, i.e. a detector that reports nothing at all. The simulator still owes
+/// its consumer a batch, so the last candidate is reported and a warning logged.
+const MAX_FILTER_REJECTIONS: usize = 1 << 12;
 
 #[derive(Debug, PartialEq)]
 pub struct Simulator {
@@ -47,6 +58,9 @@ pub struct Simulator {
     pub dead_time: f64,
     /// Detector dark count rate in counts per second. 0 disables it.
     pub dark_count_rate: f64,
+    /// Software-filter acceptance. See
+    /// [`configs::backend::Configuration::software_filter`]. 1.0 disables it.
+    pub software_filter: f64,
     /// Exponential components of the afterpulse hazard. Empty disables it.
     pub afterpulse: Vec<AfterpulseComponent>,
     /// How much faster than real time the simulation runs. See
@@ -68,6 +82,7 @@ impl Simulator {
             self.decoy_states.as_ref(),
             &self.afterpulse,
         )
+        .with_software_filter(self.software_filter)
     }
 
     /// Configured speedup, falling back to real time for non-positive values.
@@ -163,28 +178,6 @@ impl Simulator {
         let detector = self.detector_model();
         let decoy_enabled = self.decoy_states.is_some();
 
-        // Uniforms for the detector draws, taken from the dedicated stream and in a
-        // fixed order, so Alice's and Bob's sequences stay aligned regardless of
-        // which detector effects a given configuration enables.
-        //
-        // The afterpulse draws are taken for every click whether or not any
-        // components are configured, so switching afterpulsing on and off shifts
-        // neither stream.
-        let mut intensity_rand = [0f64; BATCH];
-        let mut dark_rand = [0f64; BATCH];
-        let mut gap_rand = [0f64; BATCH];
-        let mut afterpulse_rand = [[0f64; MAX_AFTERPULSE_COMPONENTS]; BATCH];
-        for i in 0..BATCH {
-            intensity_rand[i] = self.detector_rng.random();
-            dark_rand[i] = self.detector_rng.random();
-            // `random()` yields [0, 1); the geometric and exponential inverses
-            // need (0, 1].
-            gap_rand[i] = 1.0 - self.detector_rng.random::<f64>();
-            for u in afterpulse_rand[i].iter_mut() {
-                *u = 1.0 - self.detector_rng.random::<f64>();
-            }
-        }
-
         let mut alice_state_index = [0u8; BATCH];
         let mut bob_state_index = [0u8; BATCH];
         let mut results = BitArray::<[u8; BATCH_BYTES], Lsb0>::ZERO;
@@ -193,15 +186,57 @@ impl Simulator {
         let mut afterpulses = BitArray::<[u8; BATCH_BYTES], Lsb0>::ZERO;
         let mut gc_values = [0u64; BATCH];
         let mut slot = 0u64;
+        let mut filter_overrun = false;
 
         for i in 0..BATCH {
             let alice_basis_index = (alice_basis_rand[i] % num_angles) as usize;
             let bob_basis_index = (bob_basis_rand[i] % num_angles) as usize;
 
-            // When this click lands and what fired it. Both come from the same
-            // draw: the cause is decided by which hazard won the race to end the
-            // interval, so it cannot be sampled independently of the gap.
-            let click = detector.sample_click(gap_rand[i], &afterpulse_rand[i]);
+            // The next *reported* click. Candidates are drawn until one falls
+            // inside the software gate; every candidate is a real avalanche, so a
+            // rejected one still advances `slot` by its gap — it spends its dead
+            // time and seeds the afterpulse tail the next candidate races against.
+            // Rejections are therefore what turns the filter's error suppression
+            // into a loss of count rate.
+            let mut rejections = 0usize;
+            let (click, intensity, is_dark) = loop {
+                // When this click lands and what fired it. Both come from the same
+                // draw: the cause is decided by which hazard won the race to end the
+                // interval, so it cannot be sampled independently of the gap.
+                let draws = ClickDraws::sample(&mut self.detector_rng);
+                let click = detector.sample_click(draws.gap, &draws.afterpulse);
+                slot += click.gap;
+
+                // Which intensity Alice sent this click at. Drawn from the posterior
+                // P(µ | click) ∝ p_µ·Q_µ, not the prior: the batch is generated in
+                // click space, so labelling by the prior would give both intensities
+                // the same count rate and destroy the decoy signal.
+                // For an afterpulse this is the prior, not the posterior — see
+                // `intensity_for_click`.
+                let intensity = detector.intensity_for_click(click.afterpulse, draws.intensity);
+
+                // Given the intensity, did the pulse actually arrive or did the
+                // detector fire on its own? The dim intensity is missed more often, so
+                // it collects the larger dark share — that is what lifts e_mu2 above
+                // e_mu1 and leaves a real vacuum yield for the decoy bound to find.
+                // An afterpulse has its own cause and is neither.
+                let is_dark = !click.afterpulse && detector.is_dark_click(intensity, draws.dark);
+
+                // A dark count or an afterpulse is spread over the whole hardware
+                // gate and survives the software gate only with probability f; a
+                // photon detection sits inside it by construction.
+                if detector.passes_software_filter(click.afterpulse || is_dark, draws.filter) {
+                    break (click, intensity, is_dark);
+                }
+                rejections += 1;
+                if rejections >= MAX_FILTER_REJECTIONS {
+                    // Only reachable for a configuration that cannot produce clicks
+                    // at all (f at or near zero with no illumination). Report the
+                    // click rather than spin forever, and say so afterwards.
+                    filter_overrun = true;
+                    break (click, intensity, is_dark);
+                }
+            };
 
             // Calculate the total angle. Angles are u8 offsets in a 128-step circle.
             // The +32 simulates Alice sending a |+> state instead of |0>.
@@ -209,21 +244,6 @@ impl Simulator {
                 + angles_vec[bob_basis_index] as u32
                 + 32) as u8
                 & 127;
-
-            // Which intensity Alice sent this click at. Drawn from the posterior
-            // P(µ | click) ∝ p_µ·Q_µ, not the prior: the batch is generated in
-            // click space, so labelling by the prior would give both intensities
-            // the same count rate and destroy the decoy signal.
-            // For an afterpulse this is the prior, not the posterior — see
-            // `intensity_for_click`.
-            let intensity = detector.intensity_for_click(click.afterpulse, intensity_rand[i]);
-
-            // Given the intensity, did the pulse actually arrive or did the
-            // detector fire on its own? The dim intensity is missed more often, so
-            // it collects the larger dark share — that is what lifts e_mu2 above
-            // e_mu1 and leaves a real vacuum yield for the decoy bound to find.
-            // An afterpulse has its own cause and is neither.
-            let is_dark = !click.afterpulse && detector.is_dark_click(intensity, dark_rand[i]);
 
             let result = if is_dark || click.afterpulse {
                 // Neither a dark count nor an afterpulse knows anything about
@@ -256,10 +276,20 @@ impl Simulator {
             }
             // In non-decoy mode decoy_states[i] stays false.
 
-            // Advance the pulse counter to this click. The gap already includes the
-            // dead time, so GC values can never land closer than the detector allows.
-            slot += click.gap;
+            // `slot` already stands at this click: the gap of every candidate,
+            // reported or filtered out, was added as it was drawn. Each gap
+            // includes the dead time, so GC values can never land closer together
+            // than the detector allows.
             gc_values[i] = slot;
+        }
+
+        if filter_overrun {
+            tracing::warn!(
+                "Software filter rejected {} clicks in a row: software_filter is too \
+                 small for this operating point, and rejected clicks had to be \
+                 reported to keep the batch flowing.",
+                MAX_FILTER_REJECTIONS
+            );
         }
 
         Ok(QkdBatch {
@@ -395,6 +425,9 @@ mod tests {
     /// 10 µs of dead time at a 10 ns pulse period.
     const DEAD_SLOTS: u64 = 1000;
 
+    /// A detector with no software filter, so its gain, gap and dark-count
+    /// statistics are the closed forms of the model itself rather than the thinned
+    /// ones the shipped default reports.
     fn detector_sim(eta: f64, dark_count_rate: f64, qber: f64) -> Simulator {
         SimulatorBuilder::new()
             .with_hardware(
@@ -407,8 +440,48 @@ mod tests {
             .with_eta(eta)
             .with_dead_time(DEAD_TIME)
             .with_dark_count_rate(dark_count_rate)
+            .with_software_filter(1.0)
             .with_rate_limiter(false)
             .build()
+    }
+
+    /// The reference detector's own operating point: 80 MHz gating, 4.19 µs dead
+    /// time, the measured afterpulse hazard and an illumination matched to the
+    /// fitted uncorrelated hazard `p_uc = 6.03e-5`. `software_filter` is the
+    /// acceptance `f`; there are no dark counts, so afterpulses are the only noise.
+    fn reference_sim(software_filter: f64) -> Simulator {
+        SimulatorBuilder::new()
+            .with_hardware(HardwareBuilder::new().with_pulse_distance(12.5e-9).build())
+            .with_angles(vec![0, 32, 96, 64])
+            .with_qb_err(QberConfig::Fixed { value: 0.0 })
+            .with_eta(6.0253e-5)
+            .with_dead_time(4.1875e-6)
+            .with_dark_count_rate(0.0)
+            .with_afterpulse(configs::backend::reference_afterpulse())
+            .with_software_filter(software_filter)
+            .with_rate_limiter(false)
+            .build()
+    }
+
+    /// Afterpulse share of the reported clicks and their mean spacing in slots.
+    fn click_stats(sim: &mut Simulator, batches: usize) -> (f64, f64) {
+        sim.initialize_session().unwrap();
+        let (mut clicks, mut afterpulses) = (0usize, 0usize);
+        let (mut first, mut last) = (0u64, 0u64);
+        for b in 0..batches {
+            let batch = sim.generate_batch().unwrap();
+            clicks += BATCH_SIZE;
+            afterpulses += batch.afterpulses.count_ones();
+            if b == 0 {
+                first = batch.gc_values[0];
+            }
+            last = batch.gc_values[BATCH_SIZE - 1];
+        }
+
+        (
+            afterpulses as f64 / clicks as f64,
+            (last - first) as f64 / (clicks - 1) as f64,
+        )
     }
 
     /// Collect the GC values of `batches` consecutive batches from one session.
@@ -583,6 +656,9 @@ mod tests {
             .with_dead_time(DEAD_TIME)
             .with_dark_count_rate(dark_count_rate)
             .with_decoy_states(Some(ds.clone()))
+            // Unfiltered: the asymmetry under test is the one the model produces,
+            // before the software gate thins the dark counts out of it.
+            .with_software_filter(1.0)
             .with_rate_limiter(false)
             .build();
 
@@ -635,16 +711,10 @@ mod tests {
     /// term in the error budget rather than a correction.
     #[test]
     fn afterpulses_are_the_error_budget_at_the_reference_operating_point() {
-        let mut sim = SimulatorBuilder::new()
-            .with_hardware(HardwareBuilder::new().with_pulse_distance(12.5e-9).build())
-            .with_angles(vec![0, 32, 96, 64])
-            .with_qb_err(QberConfig::Fixed { value: 0.0 })
-            .with_eta(6.0253e-5)
-            .with_dead_time(4.1875e-6)
-            .with_dark_count_rate(0.0)
-            .with_afterpulse(configs::backend::reference_afterpulse())
-            .with_rate_limiter(false)
-            .build();
+        // f = 1: this is the floor the software filter exists to get under, so it has
+        // to be measured without it. See
+        // `software_filter_brings_the_afterpulse_qber_below_the_bb84_limit`.
+        let mut sim = reference_sim(1.0);
         let angles = sim.angles.clone();
 
         sim.initialize_session().unwrap();
@@ -704,6 +774,227 @@ mod tests {
         assert!(qber > 0.15, "QBER {qber} should sit near the 22 % floor");
     }
 
+    /// The software filter is a Bernoulli thinning of the *noise* only, and it is
+    /// paid for in count rate.
+    ///
+    /// Per candidate click the acceptance probability is `1 − (1−f)·a`, with `a` the
+    /// unfiltered afterpulse share (afterpulses are the only noise at this operating
+    /// point). Two things follow, and both are checked against the unfiltered run:
+    ///
+    /// - of the reported clicks only `f·a / accept` are afterpulses, so the 45 %
+    ///   afterpulse share of the raw stream falls to 17 %;
+    /// - a rejected candidate still spent its dead time and its gap, so the mean
+    ///   spacing of the reported clicks grows by exactly `1/accept` — the count rate
+    ///   drops by a third at `f = 0.25`, which is what timing filtering costs.
+    #[test]
+    fn software_filter_thins_the_noise_and_costs_count_rate() {
+        const F: f64 = 0.25;
+        let (share, mean) = click_stats(&mut reference_sim(1.0), 16);
+        let (filtered_share, filtered_mean) = click_stats(&mut reference_sim(F), 16);
+
+        let accept = 1.0 - (1.0 - F) * share;
+        assert!(
+            (accept - 0.664).abs() < 0.01,
+            "acceptance {accept} at a {share} afterpulse share"
+        );
+
+        let expected_share = F * share / accept;
+        assert!(
+            (filtered_share / expected_share - 1.0).abs() < 0.05,
+            "filtered afterpulse share {filtered_share} deviates from {expected_share}"
+        );
+        assert!(filtered_share < 0.2 && share > 0.4);
+
+        let expected_mean = mean / accept;
+        assert!(
+            (filtered_mean / expected_mean - 1.0).abs() < 0.05,
+            "filtered mean spacing {filtered_mean} deviates from {expected_mean}"
+        );
+    }
+
+    /// The report's reason for filtering: at the reference operating point
+    /// afterpulsing alone puts a ~22 % floor under the QBER, well above the ~11 %
+    /// BB84 limit, and dividing the afterpulse contribution by `f` is what brings it
+    /// back under. Filtering is not a refinement here, it is what makes the
+    /// operating point usable at all.
+    #[test]
+    fn software_filter_brings_the_afterpulse_qber_below_the_bb84_limit() {
+        let mut sim = reference_sim(0.25);
+        let angles = sim.angles.clone();
+
+        sim.initialize_session().unwrap();
+        let (mut sifted, mut errors, mut sifted_ap) = (0usize, 0usize, 0usize);
+        for _ in 0..16 {
+            let batch = sim.generate_batch().unwrap();
+            for i in 0..BATCH_SIZE {
+                let a = angles[batch.alice_state_index[i] as usize] as u32;
+                let b = angles[batch.bob_state_index[i] as usize] as u32;
+                let offset = ((a + b + 32) as u8 & 127) as usize;
+                let expected = match OVERLAP_PROBABILITIES[offset] {
+                    0 => true,
+                    u16::MAX => false,
+                    _ => continue,
+                };
+
+                sifted += 1;
+                sifted_ap += batch.afterpulses[i] as usize;
+                errors += (batch.results[i] != expected) as usize;
+            }
+        }
+
+        // The afterpulses that survive the filter still err half the time — the
+        // filter removes errors by removing the clicks that carry them, not by
+        // correcting them.
+        let qber = errors as f64 / sifted as f64;
+        let expected = 0.5 * sifted_ap as f64 / sifted as f64;
+        assert!(
+            (qber - expected).abs() < 0.02,
+            "sifted QBER {qber} should be half the surviving afterpulse share {expected}"
+        );
+        assert!(
+            qber < 0.11,
+            "QBER {qber} is still above the BB84 limit the filter exists to get under"
+        );
+        assert!(
+            qber > 0.05,
+            "QBER {qber} is too low to be the 8 % the filter should leave"
+        );
+    }
+
+    /// Dark counts are flat across the hardware gate for the same reason
+    /// afterpulses are, so the filter thins them by the same factor. `dark_count_rate`
+    /// therefore keeps meaning counts per second over the *full* gate, the way it is
+    /// measured, with `f` applied on top.
+    #[test]
+    fn software_filter_thins_dark_counts_the_same_way() {
+        const F: f64 = 0.25;
+        let eta = 1e-3;
+        // 1 Mcps of darks against a 1e-3 signal click probability: darks dominate,
+        // so the thinning shows up in the share and not just in the noise.
+        let dark_count_rate = 1e6;
+        let sim_at = |software_filter: f64| {
+            SimulatorBuilder::new()
+                .with_hardware(
+                    HardwareBuilder::new()
+                        .with_pulse_distance(PULSE_DISTANCE)
+                        .build(),
+                )
+                .with_angles(vec![0, 32, 96, 64])
+                .with_qb_err(QberConfig::Fixed { value: 0.0 })
+                .with_eta(eta)
+                .with_dead_time(DEAD_TIME)
+                .with_dark_count_rate(dark_count_rate)
+                .with_software_filter(software_filter)
+                .with_rate_limiter(false)
+                .build()
+        };
+
+        let dark_share = |software_filter: f64| {
+            let mut sim = sim_at(software_filter);
+            sim.initialize_session().unwrap();
+            let (mut dark, mut total) = (0usize, 0usize);
+            for _ in 0..8 {
+                dark += sim.generate_batch().unwrap().dark_counts.count_ones();
+                total += BATCH_SIZE;
+            }
+            dark as f64 / total as f64
+        };
+
+        // Unfiltered: d·(1−R)/Q of the clicks are dark, as before the filter existed.
+        let d = dark_count_rate * PULSE_DISTANCE;
+        let q = eta + d - eta * d;
+        let unfiltered = d * (1.0 - eta) / q;
+        assert!((dark_share(1.0) - unfiltered).abs() < 0.02);
+
+        // Filtered: the same thinning as any other noise.
+        let accept = 1.0 - (1.0 - F) * unfiltered;
+        let expected = F * unfiltered / accept;
+        let observed = dark_share(F);
+        assert!(
+            (observed - expected).abs() < 0.02,
+            "filtered dark share {observed} deviates from the expected {expected}"
+        );
+        assert!(observed < unfiltered - 0.1);
+    }
+
+    /// `f = 0` is a legal setting — an infinitely narrow software gate — and means a
+    /// perfect filter: only photon detections are reported, and the noise clicks are
+    /// paid for in dead time without ever being seen.
+    #[test]
+    fn a_perfect_filter_reports_only_photon_detections() {
+        let mut sim = reference_sim(0.0);
+        sim.dark_count_rate = 1e5;
+
+        sim.initialize_session().unwrap();
+        let mut previous = 0u64;
+        for _ in 0..4 {
+            let batch = sim.generate_batch().unwrap();
+            assert_eq!(batch.afterpulses.count_ones(), 0);
+            assert_eq!(batch.dark_counts.count_ones(), 0);
+            for gc in batch.gc_values {
+                assert!(gc > previous, "GC values must still strictly increase");
+                previous = gc;
+            }
+        }
+    }
+
+    /// A detector that can report nothing at all — a perfect filter with no
+    /// illumination, so every click is a dark count and every dark count is
+    /// rejected — must still hand its consumer a batch instead of spinning forever.
+    #[test]
+    fn an_impossible_filter_still_delivers_a_batch() {
+        let mut sim = SimulatorBuilder::new()
+            .with_hardware(
+                HardwareBuilder::new()
+                    .with_pulse_distance(PULSE_DISTANCE)
+                    .build(),
+            )
+            .with_angles(vec![0, 32, 96, 64])
+            .with_eta(0.0)
+            .with_dead_time(DEAD_TIME)
+            .with_dark_count_rate(1e5)
+            .with_software_filter(0.0)
+            .with_rate_limiter(false)
+            .build();
+
+        sim.initialize_session().unwrap();
+        let batch = sim.generate_batch().unwrap();
+        // Reported under protest, so they are labelled for what they are.
+        assert_eq!(batch.dark_counts.count_ones(), BATCH_SIZE);
+        for window in batch.gc_values.windows(2) {
+            assert!(window[1] > window[0]);
+        }
+    }
+
+    /// `f = 1` is the unfiltered detector: every candidate click is reported, so the
+    /// stream is the one the simulator produced before the filter existed. An
+    /// acceptance above 1 is clamped back to it rather than being allowed to change
+    /// the stream, and the configured default visibly does filter.
+    #[test]
+    fn unfiltered_acceptance_leaves_the_batches_untouched() {
+        let batches_at = |software_filter: f64| {
+            let mut sim = reference_sim(software_filter);
+            sim.initialize_session().unwrap();
+            (0..4)
+                .map(|_| sim.generate_batch().unwrap())
+                .collect::<Vec<_>>()
+        };
+
+        let unfiltered = batches_at(1.0);
+        let clamped = batches_at(1.5);
+        let default = batches_at(configs::backend::DEFAULT_SOFTWARE_FILTER);
+
+        for (i, plain) in unfiltered.iter().enumerate() {
+            assert_eq!(plain.gc_values, clamped[i].gc_values);
+            assert_eq!(plain.results, clamped[i].results);
+            assert_eq!(plain.afterpulses, clamped[i].afterpulses);
+        }
+        assert_ne!(
+            unfiltered[0].gc_values, default[0].gc_values,
+            "the default acceptance is supposed to filter"
+        );
+    }
+
     /// Afterpulsing is caused by an *earlier* avalanche, so the intensity drawn for
     /// the slot it lands in is still a fresh coin toss: afterpulse clicks must
     /// split between the intensities as the prior, not as the click posterior.
@@ -728,6 +1019,10 @@ mod tests {
             .with_dark_count_rate(0.0)
             .with_decoy_states(Some(ds.clone()))
             .with_afterpulse(configs::backend::reference_afterpulse())
+            // Unfiltered, to keep all the afterpulse clicks the labelling rule is
+            // measured on. The filter thins them regardless of intensity, so it
+            // cannot change the split either way.
+            .with_software_filter(1.0)
             .with_rate_limiter(false)
             .build();
 

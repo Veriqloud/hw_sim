@@ -34,6 +34,7 @@ fn valid_config() {
             pulse_distance: 1e-8,
             dead_time: 10e-6,
             dark_count_rate: 100.0,
+            software_filter: 0.25,
             speedup: 1.0,
             decoy_states: None,
             afterpulse: vec![],
@@ -109,6 +110,33 @@ fn valid_config_with_afterpulse() {
     assert!(without.afterpulse.is_empty());
 }
 
+/// The software-filter acceptance loads from the config and falls back to the
+/// quarter-width gate a file that predates the parameter did not ask for — which is
+/// the setting the reference detector is actually operated at.
+#[test]
+fn valid_config_with_software_filter() {
+    let config_json = r#"{
+    "angles": [0, 32, 64, 96],
+    "seed": 7,
+    "eta": 0.1,
+    "qberr": 0.02,
+    "pulse_distance": 12.5e-9,
+    "software_filter": 0.25
+}"#;
+
+    let config_input: Configuration = serde_json::from_str(&config_json).unwrap();
+    assert_eq!(config_input.software_filter, 0.25);
+
+    let without: Configuration = serde_json::from_str(
+        r#"{"angles": [0], "seed": 7, "eta": 0.1, "qberr": 0.02, "pulse_distance": 1e-8}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        without.software_filter,
+        configs::backend::DEFAULT_SOFTWARE_FILTER
+    );
+}
+
 #[test]
 fn valid_config_with_decoy() {
     let config_json = r#"{
@@ -135,6 +163,7 @@ fn valid_config_with_decoy() {
             pulse_distance: 1e-8,
             dead_time: 10e-6,
             dark_count_rate: 100.0,
+            software_filter: 0.25,
             speedup: 1.0,
             decoy_states: Some(DecoyStatesConfig { mu1: 0.5, mu2: 0.1, p1: 0.5 }),
             afterpulse: vec![],

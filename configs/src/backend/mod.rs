@@ -107,12 +107,24 @@ pub const DEFAULT_DEAD_TIME: f64 = 10e-6;
 /// Detector dark count rate in counts per second.
 pub const DEFAULT_DARK_COUNT_RATE: f64 = 100.0;
 
+/// Software-filter acceptance `f`: a quarter-width software gate, the typical
+/// setting of the detector the model is calibrated against.
+///
+/// Filtering is on by default because for a heavily afterpulsing InGaAs SPAD it is
+/// not optional — at its own operating point the afterpulse error floor sits above
+/// the BB84 limit without it. `1.0` turns it off.
+pub const DEFAULT_SOFTWARE_FILTER: f64 = 0.25;
+
 fn default_dead_time() -> f64 {
     DEFAULT_DEAD_TIME
 }
 
 fn default_dark_count_rate() -> f64 {
     DEFAULT_DARK_COUNT_RATE
+}
+
+fn default_software_filter() -> f64 {
+    DEFAULT_SOFTWARE_FILTER
 }
 
 /// Real time per simulated second. 1.0 runs in real time.
@@ -140,6 +152,25 @@ pub struct Configuration {
     /// of a non-zero vacuum yield. Set to `0.0` to disable.
     #[serde(default = "default_dark_count_rate")]
     pub dark_count_rate: f64,
+    /// Software-filter acceptance `f`: the fraction of the hardware gate window the
+    /// software gate keeps. Defaults to [`DEFAULT_SOFTWARE_FILTER`]; `1.0` disables
+    /// filtering.
+    ///
+    /// The signal pulse is temporally narrow and sits inside the software gate, so
+    /// every photon detection is kept. Dark counts and afterpulses are flat across
+    /// the full hardware gate, so only the fraction `f` of them lands inside it and
+    /// the rest are discarded — which is what divides the afterpulse and dark-count
+    /// contributions to the QBER by `f`.
+    ///
+    /// A discarded click still fired the detector: it costs its full dead time and
+    /// starts its own afterpulse tail, it is simply never reported. Filtering
+    /// therefore also lowers the accepted count rate, by the acceptance probability
+    /// of a click.
+    ///
+    /// `dark_count_rate` and [`Configuration::afterpulse`] are referenced to the
+    /// *full* gate, the way they are measured, and `f` is applied to them here.
+    #[serde(default = "default_software_filter")]
+    pub software_filter: f64,
     /// How much faster than real time the simulation runs. `10.0` delivers in one
     /// second what the hardware would take ten seconds to produce, so a session
     /// collects ten times the counts — detections, dark counts and all.
@@ -183,6 +214,7 @@ impl Default for Configuration {
             pulse_distance: 1e-8,
             dead_time: DEFAULT_DEAD_TIME,
             dark_count_rate: DEFAULT_DARK_COUNT_RATE,
+            software_filter: DEFAULT_SOFTWARE_FILTER,
             speedup: DEFAULT_SPEEDUP,
             decoy_states: Default::default(),
             afterpulse: Vec::new(),

@@ -252,8 +252,8 @@ consequences are implemented.
 photon, so its measurement outcome is uncorrelated with her state and is wrong
 half the time after sifting --- like a dark count. At the reference operating
 point this alone puts a $\approx22\,\%$ floor under the QBER before any timing
-filter, which is the report's conclusion that afterpulsing, not dark counts or
-optical misalignment, dominates this detector's error budget.
+filter (§\ref{sec:filter}), which is the report's conclusion that afterpulsing,
+not dark counts or optical misalignment, dominates this detector's error budget.
 
 \paragraph{Decoy intensities.} The afterpulse was caused by an avalanche in some
 \emph{earlier} slot, and the intensity of the pulse in the slot it lands in was
@@ -266,6 +266,70 @@ intensities rather than tracking their brightness, it inflates the apparent vacu
 yield $Y_0$ instead of corrupting the photon-number structure the decoy bound
 rests on. Had afterpulses been labelled with the posterior, the simulator would
 have produced streams for which the decoy estimator is inconsistent.
+
+\section{The software filter}
+\label{sec:filter}
+
+The gate is a hardware window one pulse period wide. The signal pulse is
+temporally narrow and sits at the gate peak, whereas dark counts and afterpulses
+are flat in time across the window. Accepting only a narrow software window around
+the signal --- acceptance $f$, the fraction of the hardware window kept, typically
+$0.25$ --- therefore keeps every photon detection and only the fraction $f$ of the
+background. This is §3 of the decoy report; the simulator implements it as a
+Bernoulli thinning of the \emph{labelled} click, which is all the per-gate
+resolution of §\ref{sec:limits} allows, and all that is needed:
+\[
+  P(\text{reported} \mid \text{click}) =
+  \begin{cases}
+    1 & \text{photon detection},\\
+    f & \text{dark count or afterpulse}.
+  \end{cases}
+\]
+The measured parameters are untouched by this: $\pap$ and the dark-count rate are
+referenced to the full gate --- \texttt{wide\_gates.txt} was taken without a
+filter --- and $f$ multiplies them at the point of reporting.
+
+\paragraph{A rejected click is still a click.} The avalanche happened: it blanks
+the detector for the full dead time and leaves its own afterpulse tail behind,
+it merely never reaches the timestamp stream. The simulator therefore draws
+\emph{candidate} clicks until one is reported, accumulating every candidate's gap.
+With $P(\mathcal{N})$ the unfiltered noise share of the clicks, the acceptance
+probability per candidate is
+\begin{equation}
+  \label{eq:acc}
+  p_{\mathrm{acc}} = 1 - (1-f)\,P(\mathcal{N}),
+\end{equation}
+and two consequences follow. The reported noise share is thinned to
+$f\,P(\mathcal{N})/p_{\mathrm{acc}}$, and the mean spacing of the reported clicks
+is
+\[
+  \mathbb{E}\Big[\sum_{k \le K} G_k\Big]
+  = \sum_{k\ge1} \mathbb{E}\big[G_k \mathbf{1}\{k \le K\}\big]
+  = \mathbb{E}[G] \sum_{k\ge1}(1-p_{\mathrm{acc}})^{k-1}
+  = \frac{\mathbb{E}[G]}{p_{\mathrm{acc}}},
+\]
+i.e.\ the count rate is scaled by exactly $p_{\mathrm{acc}}$. The factorisation
+holds even though a candidate's gap and its acceptance are strongly correlated
+--- afterpulses arrive sooner and are the ones rejected --- because
+$\mathbf{1}\{k \le K\}$ depends only on candidates $1 \dots k-1$ and so is
+independent of $G_k$.
+
+\paragraph{At the reference point.} $P(\mathcal{N}) = 0.4465$ (afterpulses only,
+no dark counts), so $f = 0.25$ gives $p_{\mathrm{acc}} = 0.665$: the reported
+afterpulse share falls $45\,\% \to 17\,\%$, the QBER floor
+$22\,\% \to 8\,\%$ --- under the $\sim11\,\%$ BB84 limit, which is the whole point
+of the exercise --- and the count rate $8.5 \to 5.6\,$kcps. Timing filtering buys
+a factor $\sim3$ in error rate for a third of the counts.
+
+\paragraph{Implementation notes.} The acceptance uniform is drawn for every
+candidate whether or not filtering is configured, so $f = 1$ reproduces the
+unfiltered stream bit for bit and Alice's and Bob's streams stay aligned. A
+configuration that cannot click at all ($f \to 0$ with no illumination) would
+reject candidates forever; after \texttt{MAX\_FILTER\_REJECTIONS} rejections the
+candidate is reported anyway and a warning is logged, so the simulator degrades
+loudly rather than hanging. Filtering is \textbf{on by default} ($f = 0.25$, the
+quarter-width gate the detector is operated at); $f = 1$ turns it off and recovers
+the unfiltered statistics quoted elsewhere in this note.
 
 \section{Configuration and reference values}
 
@@ -287,13 +351,16 @@ slow & $17.3944$ & $0.30703$ \\
 
 At the $4.19\,\mu$s dead time these give $C_1 = 0.3815$, $C_2 = 0.2413$, so
 $45\,\%$ of clicks are afterpulses and the count rate is $1.78\times$ what the
-illumination alone would give. Lengthening the dead time is the only lever:
+illumination alone would give (all unfiltered figures, $f = 1$). Lengthening the
+dead time is the second lever, alongside the software gate:
 $P_{\mathrm{ap}}^{\mathrm{eff}}$ falls $0.46 \to 0.21 \to 0.095$ at $4$, $10$ and
 $20\,\mu$s, at the cost of the saturated count rate --- and it is the slow
 component that survives long hold-off and sets the residual floor.
 
-Afterpulsing is \textbf{off by default} (empty component list), so existing
-configurations and their statistics are unchanged.
+Afterpulsing itself is \textbf{off by default} (empty component list): it is a
+property of a specific detector, and there is no generic value better than none.
+A configuration that does enable it is filtered at $f = 0.25$ unless it says
+otherwise.
 
 \section{Validation in the test suite}
 
@@ -311,7 +378,10 @@ configurations and their statistics are unchanged.
 \item end to end, sifted errors at zero configured QBER come only from
       afterpulses and equal half the afterpulse share;
 \item afterpulse clicks follow the intensity prior while ordinary clicks follow the
-      posterior.
+      posterior;
+\item the software filter keeps every photon detection and thins afterpulses and
+      dark counts by $f$, the reported share and mean spacing following
+      \eqref{eq:acc}, and $f = 1$ leaves the batches byte-identical.
 \end{itemize}
 
 The detector draws a fixed number of uniforms per click whether or not
@@ -338,9 +408,10 @@ configuration changes; up to two components are supported for that reason.
       likelihood, but $\chi^2/\mathrm{dof} = 6.9$ says the true trap distribution
       is somewhat broader than two lifetimes. A third component is a one-constant
       change (\texttt{MAX\_AFTERPULSE\_COMPONENTS}), at two more logarithms per click.
-\item \textbf{Gate resolution.} Everything is per-gate; sub-gate timing of the
-      avalanche and the gate profile are not modelled, which is also why the
-      software-filter acceptance $f$ of the decoy report has no counterpart here.
+\item \textbf{Gate resolution.} Everything is per-gate: sub-gate timing of the
+      avalanche and the gate profile are not modelled. The software-filter
+      acceptance $f$ (§\ref{sec:filter}) therefore enters as a thinning
+      probability rather than as a comparison of arrival times against a window.
 \end{enumerate}
 
 \begin{thebibliography}{9}
