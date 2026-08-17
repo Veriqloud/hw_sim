@@ -207,7 +207,7 @@ what binds a stack run is the per-batch IPC round trip and the node's
 postprocessing.
 
 Measured end to end on a 4-thread 2.3 GHz box (`hw_sim` + `gc` + `kms` + `node`,
-both players, one-decoy, 1e6 `key_size_per_round`, QBER 3.5%):
+both players, one-decoy, 2e6 `clicks_per_round`, QBER 3.5%):
 
 | | count rate | vs real time |
 | --- | --- | --- |
