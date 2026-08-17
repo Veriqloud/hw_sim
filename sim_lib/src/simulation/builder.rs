@@ -27,6 +27,7 @@ pub struct SimulatorBuilder {
     pub use_gcr_padding: bool,
     pub use_rate_limiter: bool,
     pub decoy_states: Option<DecoyStatesConfig>,
+    pub source_key_basis_probability: Option<f64>,
     pub dead_time: f64,
     pub dark_count_probability: f64,
     pub software_filter: f64,
@@ -52,6 +53,7 @@ impl SimulatorBuilder {
             .with_seed(conf.seed)
             .with_mode(mode)
             .with_decoy_states(conf.decoy_states.clone())
+            .with_source_key_basis_probability(conf.source_key_basis_probability)
             .with_dead_time(conf.dead_time)
             .with_dark_count_probability(conf.dark_count_probability)
             .with_software_filter(conf.software_filter)
@@ -79,6 +81,7 @@ impl SimulatorBuilder {
             last_event_count: 0,
             is_under_attack: false,
             decoy_states: self.decoy_states.clone(),
+            source_key_basis_probability: self.source_key_basis_probability,
             dead_time: self.dead_time,
             dark_count_probability: self.dark_count_probability,
             software_filter: self.software_filter,
@@ -147,6 +150,13 @@ impl SimulatorBuilder {
         self
     }
 
+    /// See [`configs::backend::Configuration::source_key_basis_probability`].
+    /// `None` keeps the uniform four-angle draw.
+    pub fn with_source_key_basis_probability(&mut self, probability: Option<f64>) -> &mut Self {
+        self.source_key_basis_probability = probability;
+        self
+    }
+
     /// Detector dead time in seconds. 0 disables it.
     pub fn with_dead_time(&mut self, dead_time: f64) -> &mut Self {
         self.dead_time = dead_time;
@@ -200,6 +210,7 @@ impl Default for SimulatorBuilder {
             use_gcr_padding: true,
             use_rate_limiter: true,
             decoy_states: None,
+            source_key_basis_probability: None,
             dead_time: DEFAULT_DEAD_TIME,
             dark_count_probability: DEFAULT_DARK_COUNT_PROBABILITY,
             software_filter: DEFAULT_SOFTWARE_FILTER,
@@ -269,6 +280,7 @@ pub mod tests {
                 last_event_count: 0,
                 is_under_attack: false,
                 decoy_states: None,
+                source_key_basis_probability: None,
                 dead_time: 10e-6,
                 dark_count_probability: 1e-6,
                 software_filter: DEFAULT_SOFTWARE_FILTER,

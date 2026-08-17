@@ -30,6 +30,48 @@ pub mod service;
 /// its consumer a batch, so the last candidate is reported and a warning logged.
 const MAX_FILTER_REJECTIONS: usize = 1 << 12;
 
+/// Angle values the node maps to the Z basis; the rest are X.
+///
+/// This mirrors `TryFrom<&DataPoint> for Basis` on the node side, which reads
+/// the angle *value* and not its position in the table — the shipped table is
+/// `[0, 32, 96, 64]`, so grouping by index would pick the wrong pairs.
+const Z_BASIS_ANGLES: [u8; 2] = [0, 64];
+
+/// Indices into an angle table, grouped by the basis the node will infer.
+///
+/// Returns `(z_indices, x_indices)`. Both groups must be non-empty for a biased
+/// draw to be possible at all.
+fn basis_groups(angles: &[u8]) -> (Vec<usize>, Vec<usize>) {
+    let mut z = Vec::new();
+    let mut x = Vec::new();
+
+    for (index, angle) in angles.iter().enumerate() {
+        if Z_BASIS_ANGLES.contains(angle) {
+            z.push(index);
+        } else {
+            x.push(index);
+        }
+    }
+
+    (z, x)
+}
+
+/// Pick an angle index with `p_z` probability of landing in the Z basis.
+///
+/// Consumes exactly one `u16` draw, the same as the uniform path it replaces, so
+/// switching the bias on does not shift any other random stream: the low bit
+/// picks the state within the basis and the remaining fifteen pick the basis.
+/// The state within a basis therefore stays uniform — this biases *which basis*
+/// a pulse is prepared in, never which state.
+fn biased_basis_index(draw: u16, p_z: f64, z: &[usize], x: &[usize]) -> usize {
+    let within = (draw & 1) as usize;
+    let selector = f64::from(draw >> 1) / f64::from(1u16 << 15);
+
+    let group = if selector < p_z { z } else { x };
+
+    group[within % group.len()]
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Simulator {
     pub(crate) angles: Vec<u8>,
@@ -54,6 +96,10 @@ pub struct Simulator {
     pub is_under_attack: bool,
     /// Decoy-state parameters. None means decoy mode is disabled.
     pub decoy_states: Option<DecoyStatesConfig>,
+    /// Source's key-basis probability for the asymmetric protocol. See
+    /// [`configs::backend::Configuration::source_key_basis_probability`]. None
+    /// keeps the uniform four-angle draw of the symmetric protocol.
+    pub source_key_basis_probability: Option<f64>,
     /// Detector dead time in seconds. 0 disables it.
     pub dead_time: f64,
     /// Per-gate dark-count probability. 0 disables it. See
@@ -189,9 +235,44 @@ impl Simulator {
         let mut slot = 0u64;
         let mut filter_overrun = false;
 
+        // Asymmetric protocol: bias the source towards the key basis and the
+        // detector the opposite way, because sifting keeps a pulse only when the
+        // two labels differ. `None` leaves the uniform draw untouched.
+        let biased_bases = match self.source_key_basis_probability {
+            Some(p) => {
+                let (z, x) = basis_groups(angles_vec);
+                if z.is_empty() || x.is_empty() {
+                    return Err(ProtocolError::Role {
+                        reason: format!(
+                            "source_key_basis_probability needs angles in both bases, \
+                             got {angles_vec:?}"
+                        ),
+                    });
+                }
+                if !(0.0..=1.0).contains(&p) {
+                    return Err(ProtocolError::Role {
+                        reason: format!("source_key_basis_probability must be in [0, 1], got {p}"),
+                    });
+                }
+                Some((p, z, x))
+            }
+            None => None,
+        };
+
         for i in 0..BATCH {
-            let alice_basis_index = (alice_basis_rand[i] % num_angles) as usize;
-            let bob_basis_index = (bob_basis_rand[i] % num_angles) as usize;
+            let (alice_basis_index, bob_basis_index) = match &biased_bases {
+                Some((p, z, x)) => (
+                    biased_basis_index(alice_basis_rand[i], *p, z, x),
+                    // Mirrored: the detector picks Z with probability 1 - p, so
+                    // the pairs that survive sifting are overwhelmingly
+                    // (source Z, detector X) — the key set.
+                    biased_basis_index(bob_basis_rand[i], 1.0 - *p, z, x),
+                ),
+                None => (
+                    (alice_basis_rand[i] % num_angles) as usize,
+                    (bob_basis_rand[i] % num_angles) as usize,
+                ),
+            };
 
             // The next *reported* click. Candidates are drawn until one falls
             // inside the software gate; every candidate is a real avalanche, so a
@@ -1215,9 +1296,12 @@ mod tests {
 
 #[cfg(test)]
 mod angle_diagnostics {
+    use crate::hardware::builder::HardwareBuilder;
     use crate::simulation::builder::SimulatorBuilder;
     use configs::backend::QberConfig;
     use std::collections::BTreeMap;
+
+    const PULSE_DISTANCE: f64 = 1e-8;
 
     /// Ground truth: with QBER forced to 0, which (alice_angle, bob_angle) pairs
     /// give a deterministic outcome, and what is `(a+b) mod 128` for them?
@@ -1257,5 +1341,131 @@ mod angle_diagnostics {
                 if det { "YES" } else { "no" }
             );
         }
+    }
+
+    /// The shipped angle table is `[0, 32, 96, 64]`, so the two bases are *not*
+    /// index parity. Grouping by index instead of by angle value would pair the
+    /// wrong states and silently produce an unbiased stream.
+    #[test]
+    fn basis_groups_read_the_angle_value_not_its_position() {
+        assert_eq!(super::basis_groups(&[0, 32, 96, 64]), (vec![0, 3], vec![1, 2]));
+        assert_eq!(super::basis_groups(&[0, 32, 64, 96]), (vec![0, 2], vec![1, 3]));
+    }
+
+    /// A biased draw must keep the state within a basis uniform: it decides which
+    /// basis a pulse is prepared in, never which state.
+    #[test]
+    fn the_biased_draw_only_biases_the_basis() {
+        let (z, x) = super::basis_groups(&[0, 32, 96, 64]);
+
+        let mut counts = [0usize; 4];
+        for draw in 0..=u16::MAX {
+            counts[super::biased_basis_index(draw, 0.9, &z, &x)] += 1;
+        }
+
+        // Angles 0 and 64 are Z, angles 32 and 96 are X.
+        let in_z = counts[0] + counts[3];
+        let in_x = counts[1] + counts[2];
+        assert!(
+            (in_z as f64 / (in_z + in_x) as f64 - 0.9).abs() < 0.01,
+            "expected ~90% Z, got {in_z} Z and {in_x} X"
+        );
+        assert_eq!(counts[0], counts[3], "states within Z must stay uniform");
+        assert_eq!(counts[1], counts[2], "states within X must stay uniform");
+    }
+
+    /// The asymmetric protocol's whole point, end to end through the simulator:
+    /// biasing the source towards Z drives the sifted pairs towards
+    /// (source Z, detector X), and the two sets come out in the intended
+    /// `p^2 : (1-p)^2` ratio because the detector is mirrored automatically.
+    ///
+    /// Sifting keeps a pair when `(a + b) % 64 == 32`, which is the rule the node
+    /// derives from the basis labels differing.
+    #[test]
+    fn a_biased_source_produces_the_intended_key_and_estimation_sets() {
+        const ANGLES: [u8; 4] = [0, 32, 96, 64];
+        let p = 0.9;
+
+        let mut sim = SimulatorBuilder::new()
+            .with_hardware(HardwareBuilder::new().with_pulse_distance(PULSE_DISTANCE).build())
+            .with_angles(ANGLES.to_vec())
+            .with_qb_err(QberConfig::Fixed { value: 0.0 })
+            .with_eta(1.0)
+            .with_seed(7)
+            .with_modulator_state(crate::hardware::modulator_state::ModulatorState::Random)
+            .with_source_key_basis_probability(Some(p))
+            .with_software_filter(1.0)
+            .build();
+
+        let (mut key_set, mut estimation_set, mut dropped) = (0usize, 0usize, 0usize);
+
+        for _ in 0..8 {
+            let batch = sim.generate_correlation_batch().unwrap();
+
+            for i in 0..crate::BATCH {
+                let a = ANGLES[batch.alice_state_index[i] as usize];
+                let b = ANGLES[batch.bob_state_index[i] as usize];
+
+                if (a as u32 + b as u32) % 64 != 32 {
+                    dropped += 1;
+                    continue;
+                }
+
+                // The source's label decides which set a surviving pair joins.
+                if super::Z_BASIS_ANGLES.contains(&a) {
+                    key_set += 1;
+                } else {
+                    estimation_set += 1;
+                }
+            }
+        }
+
+        assert!(key_set > 0 && estimation_set > 0, "both sets must be populated");
+
+        let ratio = key_set as f64 / estimation_set as f64;
+        let expected = (p / (1.0 - p)).powi(2);
+        assert!(
+            (ratio - expected).abs() < expected * 0.25,
+            "expected a key/estimation ratio near {expected:.1}, got {ratio:.1} \
+             (key {key_set}, estimation {estimation_set}, dropped {dropped})"
+        );
+
+        // Sifting efficiency is p^2 + (1-p)^2, well above the symmetric 0.5.
+        let sifted = (key_set + estimation_set) as f64;
+        let efficiency = sifted / (sifted + dropped as f64);
+        assert!(
+            efficiency > 0.7,
+            "mirrored bias should raise sifting efficiency above 0.5, got {efficiency:.3}"
+        );
+    }
+
+    /// Leaving the setting unset must not disturb any existing stream.
+    #[test]
+    fn an_unset_bias_reproduces_the_uniform_draw() {
+        let build = |probability: Option<f64>| {
+            SimulatorBuilder::new()
+                .with_hardware(HardwareBuilder::new().with_pulse_distance(PULSE_DISTANCE).build())
+                .with_angles(vec![0, 32, 96, 64])
+                .with_qb_err(QberConfig::Fixed { value: 0.0 })
+                .with_eta(1.0)
+                .with_seed(11)
+                .with_modulator_state(crate::hardware::modulator_state::ModulatorState::Random)
+                .with_source_key_basis_probability(probability)
+                .with_software_filter(1.0)
+                .build()
+        };
+
+        let unset = build(None).generate_correlation_batch().unwrap();
+        let biased = build(Some(0.9)).generate_correlation_batch().unwrap();
+
+        assert_ne!(
+            unset.alice_state_index, biased.alice_state_index,
+            "a configured bias must actually change the angle stream"
+        );
+
+        // And the unset path is stable across builds of the same seed.
+        let again = build(None).generate_correlation_batch().unwrap();
+        assert_eq!(unset.alice_state_index, again.alice_state_index);
+        assert_eq!(unset.bob_state_index, again.bob_state_index);
     }
 }
