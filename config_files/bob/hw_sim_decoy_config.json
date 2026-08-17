@@ -9,19 +9,26 @@
     "seed": 42,
     "eta": 0.01,
     "qberr": 0.03,
-    "pulse_distance": 12.5e-9,
-    "dead_time": 15e-6,
-    "dark_count_probability": 1.25e-6,
+    "pulse_distance": 1.25e-08,
+    "dead_time": 1.5e-05,
+    "dark_count_probability": 1.25e-06,
     "afterpulse": [
-      { "tau": 3.5183e-6, "p_ap": 1.2543 },
-      { "tau": 1.73944e-5, "p_ap": 0.30703 }
+      {
+        "tau": 3.5183e-06,
+        "p_ap": 1.2543
+      },
+      {
+        "tau": 1.73944e-05,
+        "p_ap": 0.30703
+      }
     ],
     "software_filter": 0.25,
     "speedup": 10.0,
+    "source_key_basis_probability": 0.9,
     "decoy_states": {
-      "mu1": 0.5,
-      "mu2": 0.1,
-      "p1": 0.7
+      "mu1": 0.29,
+      "mu2": 0.103,
+      "p1": 0.62
     }
   },
   "ipc_config": {
