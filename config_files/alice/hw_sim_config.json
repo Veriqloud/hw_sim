@@ -8,16 +8,16 @@
     ],
     "seed": 42,
     "eta": 0.01,
-    "qberr": 0.05,
+    "qberr": 0.03,
     "pulse_distance": 12.5e-9,
-    "dead_time": 10e-6,
+    "dead_time": 15e-6,
     "dark_count_probability": 1.25e-6,
     "afterpulse": [
       { "tau": 3.5183e-6, "p_ap": 1.2543 },
       { "tau": 1.73944e-5, "p_ap": 0.30703 }
     ],
     "software_filter": 0.25,
-    "speedup": 2.0
+    "speedup": 10.0
   },
   "ipc_config": {
     "command_path": "/tmp/fpga_alice",

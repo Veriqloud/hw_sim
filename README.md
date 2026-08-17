@@ -77,8 +77,8 @@ being a fixed stride, which means the observed count rate saturates at
 `1 / dead_time` however bright the source is — 100 kcps at the default.
 
 Note that this caps throughput: with the shipped `pulse_distance = 12.5e-9` and
-`eta = 0.01` the raw click rate would be 800 kcps, but a real detector with a
-10 µs dead time cannot deliver more than 100 kcps, and the simulator's rate
+`eta = 0.01` the raw click rate would be 800 kcps, but a real detector with the
+shipped 15 µs dead time cannot deliver more than 67 kcps, and the simulator's rate
 limiter slows generation to match. Lower `dead_time` if a test needs the uncapped
 rate; leave it at the physical value for anything that looks at rates.
 
@@ -128,9 +128,14 @@ afterpulse numbers the filter below then works on:
 
 | Operating point | afterpulse share of clicks | count rate | QBER floor |
 | --- | --- | --- | --- |
-| shipped `hw_sim_config` (10 µs, η = 0.01) | 3 % | 89 kcps (1.003×) | 1.5 % |
-| shipped `hw_sim_decoy_config` (10 µs, µ̄η ≈ 3.8e-3) | 6 % | 76 kcps (1.015×) | 3 % |
+| `hw_sim_config` at 10 µs (η = 0.01) | 3 % | 89 kcps (1.003×) | 1.5 % |
+| `hw_sim_decoy_config` at 10 µs (µ̄η ≈ 3.8e-3) | 6 % | 76 kcps (1.015×) | 3 % |
 | detector's own point (4.19 µs, µη = 6e-5) | 45 % | 1.78× | 22 % |
+
+These were measured at a 10 µs dead time. The shipped files now hold 15 µs, which
+suppresses both components further — 0.15 rather than 0.21 afterpulses per armed
+cycle — so the first two rows are upper bounds on the shipped point, at a count
+rate lower in proportion to the longer hold-off.
 
 The last row is the regime the detector was characterised in and the one the
 decoy-state analysis was done for; reproducing it needs `"dead_time": 4.1875e-6`
@@ -173,8 +178,8 @@ falls by exactly that factor:
 | --- | --- | --- | --- |
 | detector's own point (4.19 µs, µη = 6e-5), `f = 1` | 45 % | 8.5 kcps | 22 % |
 | the same at `f = 0.25` | 17 % | 5.6 kcps (0.66×) | 8 % |
-| shipped `hw_sim_config` at `f = 0.25` | 0.7 % | 87 kcps (0.98×) | 0.3 % |
-| shipped `hw_sim_decoy_config` at `f = 0.25` | 1.5 % | 73 kcps (0.96×) | 0.7 % |
+| `hw_sim_config` at 10 µs, `f = 0.25` | 0.7 % | 87 kcps (0.98×) | 0.3 % |
+| `hw_sim_decoy_config` at 10 µs, `f = 0.25` | 1.5 % | 73 kcps (0.96×) | 0.7 % |
 
 The first two rows are why the parameter exists, and why `0.25` is the default: at
 the detector's own operating point afterpulsing alone puts a 22 % floor under the
@@ -196,8 +201,8 @@ equivalent to scaling `pulse_distance` and `dead_time` down by the factor: every
 per-gate probability, the dark counts included, is left alone, so
 the data is bit-identical to a real-time run of the same seed and only arrives
 sooner. Use it to reach a decoy-state or finite-key sample size without waiting
-out the detector's real 100 kcps ceiling. Values below `1.0` slow the simulation
-down instead.
+out the detector's real `1 / dead_time` ceiling — 67 kcps at the shipped 15 µs.
+Values below `1.0` slow the simulation down instead.
 
 **Choosing a value.** The binding limit is the stack, not the simulator's physics.
 Standalone, generation sustains ~8 Mcps on a modest 2-core box at the one-decoy
@@ -216,9 +221,11 @@ both players, one-decoy, 2e6 `clicks_per_round`, QBER 3.5%):
 
 **The ceiling is a count rate, so it is not a speedup.** Divide it by the count
 rate your configuration actually produces: that rig runs at 27.9 kcps, hence 46x,
-but the shipped `hw_sim_config` (87 kcps) reaches only ~15x and
+but `hw_sim_config` at a 10 µs dead time (87 kcps) reaches only ~15x and
 `hw_sim_decoy_config` (73 kcps) ~17x on the same machine. A `speedup` that is safe
-for one operating point will overrun another.
+for one operating point will overrun another. The shipped 15 µs dead time lowers
+both rates by about a third and raises those factors in proportion, to roughly
+22x and 26x.
 
 At the ceiling the node's postprocessing is what saturates — a 93% duty cycle,
 1.45 s per round of 2.0M counts. It is worth knowing where that ceiling has been
@@ -232,8 +239,9 @@ producing, the FIFOs stay full, and the node stalls without producing key rather
 than simply running slower. So leave headroom rather than configuring the measured
 edge, and re-measure the pipeline after changing the operating point — a benchmark
 of `hw_sim` alone overstates the safe value by orders of magnitude. The shipped
-configs use `2.0`, which is well inside the headroom above at any of these
-operating points.
+configs use `10.0`, which is under half the ~22x the shipped operating point
+allows on the rig above — but that is a measured ceiling for one machine, so
+re-check it on a slower box before trusting it.
 
 Below the ceiling the rate limiter tracks the requested factor exactly. It
 schedules against the session start rather than per batch, so a transient stall
