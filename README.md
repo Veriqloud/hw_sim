@@ -65,7 +65,7 @@ quarter-width gate, which does change their statistics.
 | Parameter | Default | Meaning |
 | --- | --- | --- |
 | `dead_time` | `10e-6` (10 µs) | Seconds the detector stays blind after a click. `0.0` disables it. |
-| `dark_count_rate` | `100.0` | Dark counts per second, over the full gate. `0.0` disables them. |
+| `dark_count_probability` | `1e-6` | Dark-count probability per gate, over the full gate. `0.0` disables them. |
 | `afterpulse` | `[]` | Exponential components of the afterpulse hazard, over the full gate. Empty disables it; the shipped files set the measured ones. |
 | `software_filter` | `0.25` | Fraction of the gate window the software gate keeps. `1.0` disables filtering. |
 | `speedup` | `1.0` | How much faster than real time the simulation runs. |
@@ -87,6 +87,14 @@ uncorrelated with her state and are wrong half the time after sifting. Because a
 dim pulse is missed more often, a larger share of its clicks are dark — which is
 what makes the decoy intensity's error rate exceed the signal intensity's and
 gives the decoy-state analysis a non-zero vacuum yield to work with.
+
+They are configured as a probability **per gate**, `p_dc`, not as a rate: that is
+the quantity the datasheet and the afterpulse fit both work in, and it is the one
+that does not silently change meaning when the clock does. A rate `D` in counts per
+second is `p_dc = D · pulse_distance`, so the 100 cps of a typical InGaAs SPAD is
+`1.25e-6` at the shipped 12.5 ns gate period — which is what the shipped files
+carry. Because the value is per gate, changing `pulse_distance` or `speedup` leaves
+the detector it describes alone; only the counts per second follow the clock.
 
 **Afterpulses** are the detector's memory. An avalanche leaves charge trapped in
 the multiplication region; each carrier that escapes into a later armed gate
@@ -150,7 +158,7 @@ all but a fraction `f` of the background:
 "software_filter": 0.25
 ```
 
-Everything else stays as measured. `dark_count_rate` and the `afterpulse`
+Everything else stays as measured. `dark_count_probability` and the `afterpulse`
 amplitudes are referenced to the *full* gate — that is how the reference detector
 was characterised, in wide gates with no filter — and `f` is applied on top of
 them rather than folded into them, so the two sets of numbers stay independent.
@@ -184,8 +192,8 @@ and only photon detections are reported.
 **Speedup** compresses the clock. `"speedup": 10.0` delivers in one second what
 the hardware would take ten seconds to produce, so a session of a given wall-clock
 length collects ten times the counts — detections, dark counts and all. It is
-equivalent to scaling `pulse_distance` and `dead_time` down by the factor while
-scaling `dark_count_rate` up by it: every per-pulse probability is left alone, so
+equivalent to scaling `pulse_distance` and `dead_time` down by the factor: every
+per-gate probability, the dark counts included, is left alone, so
 the data is bit-identical to a real-time run of the same seed and only arrives
 sooner. Use it to reach a decoy-state or finite-key sample size without waiting
 out the detector's real 100 kcps ceiling. Values below `1.0` slow the simulation

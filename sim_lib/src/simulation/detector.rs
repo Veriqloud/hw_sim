@@ -98,7 +98,7 @@ impl DetectorModel {
     ///
     /// `eta` is the single-photon transmission, `pulse_distance` the laser period
     /// in seconds, `dead_time` the detector dead time in seconds and
-    /// `dark_count_rate` the dark count rate in counts per second.
+    /// `dark_count_probability` the per-gate dark-count probability `p_dc`.
     ///
     /// The two modes model two different sources, by design:
     ///
@@ -115,12 +115,13 @@ impl DetectorModel {
         eta: f64,
         pulse_distance: f64,
         dead_time: f64,
-        dark_count_rate: f64,
+        dark_count_probability: f64,
         decoy: Option<&DecoyStatesConfig>,
         afterpulse: &[AfterpulseComponent],
     ) -> Self {
-        let dark_probability = if pulse_distance > 0.0 && dark_count_rate > 0.0 {
-            (dark_count_rate * pulse_distance).clamp(0.0, 1.0)
+        // The `> 0.0` test also drops NaN, which would otherwise poison every gain.
+        let dark_probability = if dark_count_probability > 0.0 {
+            dark_count_probability.min(1.0)
         } else {
             0.0
         };
@@ -511,12 +512,12 @@ mod tests {
     #[test]
     fn dark_counts_lift_the_gain_above_the_transmission() {
         let eta = 1e-4;
-        let with_dark = DetectorModel::new(eta, 1e-8, 0.0, 1e5, None, &[]);
+        let with_dark = DetectorModel::new(eta, 1e-8, 0.0, 1e-3, None, &[]);
         let without_dark = DetectorModel::new(eta, 1e-8, 0.0, 0.0, None, &[]);
 
         assert!(with_dark.click_probability > without_dark.click_probability);
         assert_eq!(without_dark.dark_given_click, [0.0, 0.0]);
-        // d = 1e5 * 1e-8 = 1e-3 against eta = 1e-4, so darks dominate the clicks.
+        // d = 1e-3 per gate against eta = 1e-4, so darks dominate the clicks.
         assert!(with_dark.dark_given_click[0] > 0.9);
     }
 
@@ -525,7 +526,7 @@ mod tests {
     /// a real vacuum yield to estimate.
     #[test]
     fn dim_intensity_collects_the_larger_dark_share() {
-        let model = DetectorModel::new(0.002, 1e-8, 10e-6, 100.0, Some(&DS), &[]);
+        let model = DetectorModel::new(0.002, 1e-8, 10e-6, 1e-6, Some(&DS), &[]);
 
         assert!(
             model.dark_given_click[Intensity::Mu2 as usize]
@@ -559,7 +560,7 @@ mod tests {
             mu2: 0.3,
             p1: 0.7,
         };
-        let model = DetectorModel::new(0.01, 1e-8, 10e-6, 100.0, Some(&ds), &[]);
+        let model = DetectorModel::new(0.01, 1e-8, 10e-6, 1e-6, Some(&ds), &[]);
 
         assert!((model.p1_given_click - ds.p1).abs() < 1e-12);
     }

@@ -3,8 +3,8 @@ use rand_pcg::Pcg64Mcg;
 use std::time::Instant;
 
 use configs::backend::{
-    AfterpulseComponent, Configuration, DEFAULT_DARK_COUNT_RATE, DEFAULT_DEAD_TIME, DEFAULT_ETA,
-    DEFAULT_SOFTWARE_FILTER, DEFAULT_SPEEDUP, DecoyStatesConfig, QberConfig,
+    AfterpulseComponent, Configuration, DEFAULT_DARK_COUNT_PROBABILITY, DEFAULT_DEAD_TIME,
+    DEFAULT_ETA, DEFAULT_SOFTWARE_FILTER, DEFAULT_SPEEDUP, DecoyStatesConfig, QberConfig,
 };
 
 use crate::{
@@ -28,7 +28,7 @@ pub struct SimulatorBuilder {
     pub use_rate_limiter: bool,
     pub decoy_states: Option<DecoyStatesConfig>,
     pub dead_time: f64,
-    pub dark_count_rate: f64,
+    pub dark_count_probability: f64,
     pub software_filter: f64,
     pub afterpulse: Vec<AfterpulseComponent>,
     pub speedup: f64,
@@ -53,7 +53,7 @@ impl SimulatorBuilder {
             .with_mode(mode)
             .with_decoy_states(conf.decoy_states.clone())
             .with_dead_time(conf.dead_time)
-            .with_dark_count_rate(conf.dark_count_rate)
+            .with_dark_count_probability(conf.dark_count_probability)
             .with_software_filter(conf.software_filter)
             .with_afterpulse(conf.afterpulse.clone())
             .with_speedup(conf.speedup)
@@ -80,7 +80,7 @@ impl SimulatorBuilder {
             is_under_attack: false,
             decoy_states: self.decoy_states.clone(),
             dead_time: self.dead_time,
-            dark_count_rate: self.dark_count_rate,
+            dark_count_probability: self.dark_count_probability,
             software_filter: self.software_filter,
             afterpulse: self.afterpulse.to_owned(),
             speedup: self.speedup,
@@ -153,9 +153,9 @@ impl SimulatorBuilder {
         self
     }
 
-    /// Detector dark count rate in counts per second. 0 disables it.
-    pub fn with_dark_count_rate(&mut self, dark_count_rate: f64) -> &mut Self {
-        self.dark_count_rate = dark_count_rate;
+    /// Per-gate dark-count probability. 0 disables it.
+    pub fn with_dark_count_probability(&mut self, dark_count_probability: f64) -> &mut Self {
+        self.dark_count_probability = dark_count_probability;
         self
     }
 
@@ -201,7 +201,7 @@ impl Default for SimulatorBuilder {
             use_rate_limiter: true,
             decoy_states: None,
             dead_time: DEFAULT_DEAD_TIME,
-            dark_count_rate: DEFAULT_DARK_COUNT_RATE,
+            dark_count_probability: DEFAULT_DARK_COUNT_PROBABILITY,
             software_filter: DEFAULT_SOFTWARE_FILTER,
             // Off by default: afterpulsing is a property of a specific detector,
             // and there is no generic value that is better than none.
@@ -246,7 +246,7 @@ pub mod tests {
             .with_gcr_padding(false)
             .with_rate_limiter(false)
             .with_dead_time(10e-6)
-            .with_dark_count_rate(100.)
+            .with_dark_count_probability(1e-6)
             .with_speedup(4.)
             .build();
 
@@ -270,7 +270,7 @@ pub mod tests {
                 is_under_attack: false,
                 decoy_states: None,
                 dead_time: 10e-6,
-                dark_count_rate: 100.,
+                dark_count_probability: 1e-6,
                 software_filter: DEFAULT_SOFTWARE_FILTER,
                 afterpulse: Vec::new(),
                 speedup: 4.,

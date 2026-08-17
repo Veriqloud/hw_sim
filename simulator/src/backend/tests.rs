@@ -23,8 +23,9 @@ fn valid_config() {
 
     println!("Backend Config {:?}", &config_input);
 
-    // decoy_states absent in JSON → decoy mode off. dead_time and dark_count_rate
-    // absent → the typical detector defaults, so pre-existing configs keep loading.
+    // decoy_states absent in JSON → decoy mode off. dead_time and the dark-count
+    // probability absent → the typical detector defaults, so pre-existing configs
+    // keep loading.
     assert_eq!(
         Configuration {
             angles: vec![0, 10, 11, 12],
@@ -33,7 +34,7 @@ fn valid_config() {
             qberr: QberConfig::Fixed { value: 0.02 },
             pulse_distance: 1e-8,
             dead_time: 10e-6,
-            dark_count_rate: 100.0,
+            dark_count_probability: 1e-6,
             software_filter: 0.25,
             speedup: 1.0,
             decoy_states: None,
@@ -52,13 +53,13 @@ fn valid_config_with_explicit_detector_parameters() {
     "qberr": 0.02,
     "pulse_distance": 1e-8,
     "dead_time": 2.5e-6,
-    "dark_count_rate": 250.0
+    "dark_count_probability": 2.5e-6
 }"#;
 
     let config_input: Configuration = serde_json::from_str(&config_json).unwrap();
 
     assert_eq!(config_input.dead_time, 2.5e-6);
-    assert_eq!(config_input.dark_count_rate, 250.0);
+    assert_eq!(config_input.dark_count_probability, 2.5e-6);
     // Omitted -> real time.
     assert_eq!(config_input.speedup, 1.0);
 }
@@ -162,7 +163,7 @@ fn valid_config_with_decoy() {
             qberr: QberConfig::Fixed { value: 0.05 },
             pulse_distance: 1e-8,
             dead_time: 10e-6,
-            dark_count_rate: 100.0,
+            dark_count_probability: 1e-6,
             software_filter: 0.25,
             speedup: 1.0,
             decoy_states: Some(DecoyStatesConfig { mu1: 0.5, mu2: 0.1, p1: 0.5 }),
@@ -445,7 +446,7 @@ fn test_rate_limiting_slow_rate() {
         .with_mode(SimulatorMode::Detector)
         .with_eta(eta)
         .with_dead_time(0.0)
-        .with_dark_count_rate(0.0)
+        .with_dark_count_probability(0.0)
         .with_angles(vec![0, 32, 64, 96])
         .with_modulator_state(ModulatorState::Random)
         .build();
@@ -503,7 +504,7 @@ fn test_rate_limiting_high_speed() {
         .with_mode(SimulatorMode::Detector)
         .with_eta(eta)
         .with_dead_time(0.0)
-        .with_dark_count_rate(0.0)
+        .with_dark_count_probability(0.0)
         .with_angles(vec![0, 32, 64, 96])
         .with_modulator_state(ModulatorState::Random)
         .build();
@@ -555,7 +556,7 @@ fn test_dead_time_throttles_generation_rate() {
         .with_mode(SimulatorMode::Detector)
         .with_eta(1.0) // every live slot would click if the detector were free
         .with_dead_time(dead_time)
-        .with_dark_count_rate(0.0)
+        .with_dark_count_probability(0.0)
         .with_angles(vec![0, 32, 64, 96])
         .with_modulator_state(ModulatorState::Random)
         .build();
@@ -610,7 +611,7 @@ fn test_speedup_scales_the_generation_rate() {
         .with_mode(SimulatorMode::Detector)
         .with_eta(1.0)
         .with_dead_time(dead_time)
-        .with_dark_count_rate(0.0)
+        .with_dark_count_probability(0.0)
         .with_speedup(speedup)
         .with_angles(vec![0, 32, 64, 96])
         .with_modulator_state(ModulatorState::Random)

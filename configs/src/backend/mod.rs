@@ -104,8 +104,9 @@ pub const DEFAULT_ETA: f64 = 0.01;
 /// and caps the sustainable count rate at 1/dead_time = 100 kcps.
 pub const DEFAULT_DEAD_TIME: f64 = 10e-6;
 
-/// Detector dark count rate in counts per second.
-pub const DEFAULT_DARK_COUNT_RATE: f64 = 100.0;
+/// Dark-count probability per gate. `1e-6` is 100 counts per second at a 10 ns
+/// gate period, a typical free-running InGaAs SPAD.
+pub const DEFAULT_DARK_COUNT_PROBABILITY: f64 = 1e-6;
 
 /// Software-filter acceptance `f`: a quarter-width software gate, the typical
 /// setting of the detector the model is calibrated against.
@@ -119,8 +120,8 @@ fn default_dead_time() -> f64 {
     DEFAULT_DEAD_TIME
 }
 
-fn default_dark_count_rate() -> f64 {
-    DEFAULT_DARK_COUNT_RATE
+fn default_dark_count_probability() -> f64 {
+    DEFAULT_DARK_COUNT_PROBABILITY
 }
 
 fn default_software_filter() -> f64 {
@@ -147,11 +148,21 @@ pub struct Configuration {
     /// rate saturates at `1 / dead_time`. Set to `0.0` to disable.
     #[serde(default = "default_dead_time")]
     pub dead_time: f64,
-    /// Detector dark count rate in counts per second. Dark counts fire independently
-    /// of Alice's pulse, so they carry a random result and are the simulator's source
-    /// of a non-zero vacuum yield. Set to `0.0` to disable.
-    #[serde(default = "default_dark_count_rate")]
-    pub dark_count_rate: f64,
+    /// Dark-count probability per gate, `p_dc`. Dark counts fire independently of
+    /// Alice's pulse, so they carry a random result and are the simulator's source of
+    /// a non-zero vacuum yield. Set to `0.0` to disable.
+    ///
+    /// This is the per-gate probability the detector datasheet and the afterpulse fit
+    /// both work in, not a rate: a dark count rate `D` in counts per second is
+    /// `p_dc = D · pulse_distance`, so 100 cps at a 12.5 ns gate period is `1.25e-6`.
+    /// Stating it per gate keeps it independent of `pulse_distance` and of `speedup`,
+    /// both of which are free here — the same number describes the same detector
+    /// whatever clock it is run at.
+    ///
+    /// Like [`Configuration::afterpulse`] it is referenced to the *full* gate; see
+    /// [`Configuration::software_filter`].
+    #[serde(default = "default_dark_count_probability")]
+    pub dark_count_probability: f64,
     /// Software-filter acceptance `f`: the fraction of the hardware gate window the
     /// software gate keeps. Defaults to [`DEFAULT_SOFTWARE_FILTER`]; `1.0` disables
     /// filtering.
@@ -167,8 +178,8 @@ pub struct Configuration {
     /// therefore also lowers the accepted count rate, by the acceptance probability
     /// of a click.
     ///
-    /// `dark_count_rate` and [`Configuration::afterpulse`] are referenced to the
-    /// *full* gate, the way they are measured, and `f` is applied to them here.
+    /// `dark_count_probability` and [`Configuration::afterpulse`] are referenced to
+    /// the *full* gate, the way they are measured, and `f` is applied to them here.
     #[serde(default = "default_software_filter")]
     pub software_filter: f64,
     /// How much faster than real time the simulation runs. `10.0` delivers in one
@@ -176,8 +187,8 @@ pub struct Configuration {
     /// collects ten times the counts — detections, dark counts and all.
     ///
     /// This is a pure change of clock: it is equivalent to scaling `pulse_distance`
-    /// and `dead_time` down by the factor while scaling `dark_count_rate` up by it,
-    /// which leaves every per-pulse probability untouched. The generated data is
+    /// and `dead_time` down by the factor, which leaves every per-gate probability —
+    /// `dark_count_probability` included — untouched. The generated data is
     /// therefore bit-identical to a real-time run of the same seed — only the
     /// wall-clock time taken to hand it over shrinks.
     ///
@@ -213,7 +224,7 @@ impl Default for Configuration {
             qberr: QberConfig::default(),
             pulse_distance: 1e-8,
             dead_time: DEFAULT_DEAD_TIME,
-            dark_count_rate: DEFAULT_DARK_COUNT_RATE,
+            dark_count_probability: DEFAULT_DARK_COUNT_PROBABILITY,
             software_filter: DEFAULT_SOFTWARE_FILTER,
             speedup: DEFAULT_SPEEDUP,
             decoy_states: Default::default(),

@@ -8,7 +8,7 @@
         "qberr": 0.02,
         "pulse_distance": 12.5e-9,
         "dead_time": 10e-6,
-        "dark_count_rate": 100.0,
+        "dark_count_probability": 1.25e-6,
         "afterpulse": [
             { "tau": 3.5183e-6, "p_ap": 1.2543 },
             { "tau": 1.73944e-5, "p_ap": 0.30703 }

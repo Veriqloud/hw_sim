@@ -285,9 +285,10 @@ resolution of §\ref{sec:limits} allows, and all that is needed:
     f & \text{dark count or afterpulse}.
   \end{cases}
 \]
-The measured parameters are untouched by this: $\pap$ and the dark-count rate are
-referenced to the full gate --- \texttt{wide\_gates.txt} was taken without a
-filter --- and $f$ multiplies them at the point of reporting.
+The measured parameters are untouched by this: $\pap$ and the per-gate dark-count
+probability $p_{\mathrm{dc}}$ are referenced to the full gate ---
+\texttt{wide\_gates.txt} was taken without a filter --- and $f$ multiplies them at
+the point of reporting.
 
 \paragraph{A rejected click is still a click.} The avalanche happened: it blanks
 the detector for the full dead time and leaves its own afterpulse tail behind,

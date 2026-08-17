@@ -56,8 +56,9 @@ pub struct Simulator {
     pub decoy_states: Option<DecoyStatesConfig>,
     /// Detector dead time in seconds. 0 disables it.
     pub dead_time: f64,
-    /// Detector dark count rate in counts per second. 0 disables it.
-    pub dark_count_rate: f64,
+    /// Per-gate dark-count probability. 0 disables it. See
+    /// [`configs::backend::Configuration::dark_count_probability`].
+    pub dark_count_probability: f64,
     /// Software-filter acceptance. See
     /// [`configs::backend::Configuration::software_filter`]. 1.0 disables it.
     pub software_filter: f64,
@@ -71,14 +72,14 @@ pub struct Simulator {
 impl Simulator {
     /// Detector statistics for the current configuration.
     ///
-    /// Rebuilt per batch so a reconfigured `eta`, dead time or dark count rate
-    /// takes effect on the next batch rather than at session start.
+    /// Rebuilt per batch so a reconfigured `eta`, dead time or dark-count
+    /// probability takes effect on the next batch rather than at session start.
     fn detector_model(&self) -> DetectorModel {
         DetectorModel::new(
             self.eta,
             self.hw.pulse_distance,
             self.dead_time,
-            self.dark_count_rate,
+            self.dark_count_probability,
             self.decoy_states.as_ref(),
             &self.afterpulse,
         )
@@ -382,11 +383,11 @@ impl Simulator {
         // rate picks up the dead-time suppression for free.
         //
         // `speedup` only compresses the clock. Dividing here is what makes a
-        // speedup of s equivalent to scaling pulse_distance and dead_time down by s
-        // and dark_count_rate up by s: every per-pulse probability is untouched, so
-        // the batches are identical to a real-time run and simply arrive s times
-        // sooner. Applying it to the detector model instead would change the
-        // statistics rather than the pace.
+        // speedup of s equivalent to scaling pulse_distance and dead_time down by s:
+        // every per-gate probability, the dark counts included, is untouched, so the
+        // batches are identical to a real-time run and simply arrive s times sooner.
+        // Applying it to the detector model instead would change the statistics
+        // rather than the pace.
         let target_duration_from_start = Duration::from_secs_f64(
             self.last_event_count as f64 * self.hw.pulse_distance / self.effective_speedup(),
         );
@@ -428,7 +429,7 @@ mod tests {
     /// A detector with no software filter, so its gain, gap and dark-count
     /// statistics are the closed forms of the model itself rather than the thinned
     /// ones the shipped default reports.
-    fn detector_sim(eta: f64, dark_count_rate: f64, qber: f64) -> Simulator {
+    fn detector_sim(eta: f64, dark_count_probability: f64, qber: f64) -> Simulator {
         SimulatorBuilder::new()
             .with_hardware(
                 HardwareBuilder::new()
@@ -439,7 +440,7 @@ mod tests {
             .with_qb_err(QberConfig::Fixed { value: qber })
             .with_eta(eta)
             .with_dead_time(DEAD_TIME)
-            .with_dark_count_rate(dark_count_rate)
+            .with_dark_count_probability(dark_count_probability)
             .with_software_filter(1.0)
             .with_rate_limiter(false)
             .build()
@@ -456,7 +457,7 @@ mod tests {
             .with_qb_err(QberConfig::Fixed { value: 0.0 })
             .with_eta(6.0253e-5)
             .with_dead_time(4.1875e-6)
-            .with_dark_count_rate(0.0)
+            .with_dark_count_probability(0.0)
             .with_afterpulse(configs::backend::reference_afterpulse())
             .with_software_filter(software_filter)
             .with_rate_limiter(false)
@@ -498,7 +499,7 @@ mod tests {
     /// batch boundary, where the old fixed-stride model left an artificial gap.
     #[test]
     fn gc_values_never_violate_the_dead_time() {
-        let mut sim = detector_sim(0.1, 100.0, 0.0);
+        let mut sim = detector_sim(0.1, 1e-6, 0.0);
         let gcs = gc_series(&mut sim, 8);
 
         for window in gcs.windows(2) {
@@ -557,10 +558,10 @@ mod tests {
     #[test]
     fn dark_counts_appear_at_the_configured_rate() {
         let eta = 1e-3;
-        // 1 Mcps of darks against a 1e-3 signal click probability: a large but
+        // 1e-2 of darks per gate against a 1e-3 signal click probability: a large but
         // representative share, big enough to measure over a few batches.
-        let dark_count_rate = 1e6;
-        let mut sim = detector_sim(eta, dark_count_rate, 0.0);
+        let dark_count_probability = 1e-2;
+        let mut sim = detector_sim(eta, dark_count_probability, 0.0);
 
         sim.initialize_session().unwrap();
         let (mut dark, mut total) = (0usize, 0usize);
@@ -570,7 +571,7 @@ mod tests {
             total += BATCH_SIZE;
         }
 
-        let d = dark_count_rate * PULSE_DISTANCE;
+        let d = dark_count_probability;
         let q = eta + d - eta * d;
         let expected = d * (1.0 - eta) / q;
         let observed = dark as f64 / total as f64;
@@ -581,6 +582,63 @@ mod tests {
         );
     }
 
+    /// Dark counts are configured per gate, so the same number describes the same
+    /// detector whatever clock it is gated at: changing `pulse_distance` leaves every
+    /// per-gate statistic — the dark share and the mean gap in gates — untouched, and
+    /// only the counts per *second* move, with the clock.
+    ///
+    /// A rate in counts per second could not do that: it would have to be rescaled by
+    /// hand whenever `pulse_distance` or `speedup` changed, and every value in a
+    /// config file would silently mean a different detector.
+    #[test]
+    fn dark_counts_are_configured_per_gate_not_per_second() {
+        let per_gate = |pulse_distance: f64| {
+            let mut sim = SimulatorBuilder::new()
+                .with_hardware(
+                    HardwareBuilder::new()
+                        .with_pulse_distance(pulse_distance)
+                        .build(),
+                )
+                .with_angles(vec![0, 32, 96, 64])
+                .with_qb_err(QberConfig::Fixed { value: 0.0 })
+                .with_eta(1e-3)
+                // No dead time: it is configured in seconds, so it is the one
+                // parameter that does depend on the clock.
+                .with_dead_time(0.0)
+                .with_dark_count_probability(1e-2)
+                .with_software_filter(1.0)
+                .with_rate_limiter(false)
+                .build();
+
+            sim.initialize_session().unwrap();
+            let (mut dark, mut clicks, mut span) = (0usize, 0usize, 0u64);
+            for _ in 0..4 {
+                let batch = sim.generate_batch().unwrap();
+                dark += batch.dark_counts.count_ones();
+                clicks += BATCH_SIZE;
+                span = batch.gc_values[BATCH_SIZE - 1];
+            }
+            (
+                dark as f64 / clicks as f64,
+                span as f64 / clicks as f64,
+                clicks as f64 / (span as f64 * pulse_distance),
+            )
+        };
+
+        // 80 MHz gating against 100 MHz: 1.25x the gates per second.
+        let (share, gap, cps) = per_gate(12.5e-9);
+        let (fast_share, fast_gap, fast_cps) = per_gate(1e-8);
+
+        assert!(
+            (share - fast_share).abs() < 0.01 && (gap / fast_gap - 1.0).abs() < 0.05,
+            "per-gate statistics moved with the clock: {share}/{gap} vs {fast_share}/{fast_gap}"
+        );
+        assert!(
+            (fast_cps / cps - 1.25).abs() < 0.05,
+            "counts per second {fast_cps} vs {cps} should follow the gate rate"
+        );
+    }
+
     /// A dark count fires without knowing Alice's state, so on a correlated angle
     /// pair it is wrong half the time. With QBER configured to zero, every sifted
     /// error must therefore be a dark count, and the error rate must be half the
@@ -588,8 +646,7 @@ mod tests {
     #[test]
     fn dark_counts_are_the_only_error_source_at_zero_qber() {
         let eta = 1e-3;
-        let dark_count_rate = 1e6;
-        let mut sim = detector_sim(eta, dark_count_rate, 0.0);
+        let mut sim = detector_sim(eta, 1e-2, 0.0);
         let angles = sim.angles.clone();
 
         sim.initialize_session().unwrap();
@@ -641,9 +698,9 @@ mod tests {
             p1: 0.7,
         };
         let eta = 1e-3;
-        // Chosen so the per-slot dark probability sits between R2 and R1: both
+        // Chosen so the per-gate dark probability sits between R2 and R1: both
         // intensities then collect a measurable, and clearly different, dark share.
-        let dark_count_rate = 3e4;
+        let dark_count_probability = 3e-4;
         let mut sim = SimulatorBuilder::new()
             .with_hardware(
                 HardwareBuilder::new()
@@ -654,7 +711,7 @@ mod tests {
             .with_qb_err(QberConfig::Fixed { value: 0.0 })
             .with_eta(eta)
             .with_dead_time(DEAD_TIME)
-            .with_dark_count_rate(dark_count_rate)
+            .with_dark_count_probability(dark_count_probability)
             .with_decoy_states(Some(ds.clone()))
             // Unfiltered: the asymmetry under test is the one the model produces,
             // before the software gate thins the dark counts out of it.
@@ -685,7 +742,7 @@ mod tests {
         );
 
         // Counts must still split as p_mu·Q_mu, now with the dark counts folded in.
-        let d = dark_count_rate * PULSE_DISTANCE;
+        let d = dark_count_probability;
         let gain = |mu: f64| {
             let r = 1.0 - (-mu * eta).exp();
             r + d - r * d
@@ -862,16 +919,16 @@ mod tests {
     }
 
     /// Dark counts are flat across the hardware gate for the same reason
-    /// afterpulses are, so the filter thins them by the same factor. `dark_count_rate`
-    /// therefore keeps meaning counts per second over the *full* gate, the way it is
-    /// measured, with `f` applied on top.
+    /// afterpulses are, so the filter thins them by the same factor.
+    /// `dark_count_probability` therefore keeps meaning the click probability over the
+    /// *full* gate, the way it is measured, with `f` applied on top.
     #[test]
     fn software_filter_thins_dark_counts_the_same_way() {
         const F: f64 = 0.25;
         let eta = 1e-3;
-        // 1 Mcps of darks against a 1e-3 signal click probability: darks dominate,
-        // so the thinning shows up in the share and not just in the noise.
-        let dark_count_rate = 1e6;
+        // 1e-2 of darks per gate against a 1e-3 signal click probability: darks
+        // dominate, so the thinning shows up in the share and not just in the noise.
+        let dark_count_probability = 1e-2;
         let sim_at = |software_filter: f64| {
             SimulatorBuilder::new()
                 .with_hardware(
@@ -883,7 +940,7 @@ mod tests {
                 .with_qb_err(QberConfig::Fixed { value: 0.0 })
                 .with_eta(eta)
                 .with_dead_time(DEAD_TIME)
-                .with_dark_count_rate(dark_count_rate)
+                .with_dark_count_probability(dark_count_probability)
                 .with_software_filter(software_filter)
                 .with_rate_limiter(false)
                 .build()
@@ -901,7 +958,7 @@ mod tests {
         };
 
         // Unfiltered: d·(1−R)/Q of the clicks are dark, as before the filter existed.
-        let d = dark_count_rate * PULSE_DISTANCE;
+        let d = dark_count_probability;
         let q = eta + d - eta * d;
         let unfiltered = d * (1.0 - eta) / q;
         assert!((dark_share(1.0) - unfiltered).abs() < 0.02);
@@ -923,7 +980,7 @@ mod tests {
     #[test]
     fn a_perfect_filter_reports_only_photon_detections() {
         let mut sim = reference_sim(0.0);
-        sim.dark_count_rate = 1e5;
+        sim.dark_count_probability = 1.25e-3;
 
         sim.initialize_session().unwrap();
         let mut previous = 0u64;
@@ -952,7 +1009,7 @@ mod tests {
             .with_angles(vec![0, 32, 96, 64])
             .with_eta(0.0)
             .with_dead_time(DEAD_TIME)
-            .with_dark_count_rate(1e5)
+            .with_dark_count_probability(1e-3)
             .with_software_filter(0.0)
             .with_rate_limiter(false)
             .build();
@@ -1016,7 +1073,7 @@ mod tests {
             .with_qb_err(QberConfig::Fixed { value: 0.0 })
             .with_eta(2e-4)
             .with_dead_time(4.1875e-6)
-            .with_dark_count_rate(0.0)
+            .with_dark_count_probability(0.0)
             .with_decoy_states(Some(ds.clone()))
             .with_afterpulse(configs::backend::reference_afterpulse())
             // Unfiltered, to keep all the afterpulse clicks the labelling rule is
@@ -1073,7 +1130,7 @@ mod tests {
                 .with_qb_err(QberConfig::Fixed { value: 0.05 })
                 .with_eta(0.01)
                 .with_dead_time(DEAD_TIME)
-                .with_dark_count_rate(1e5)
+                .with_dark_count_probability(1e-3)
                 .with_speedup(speedup)
                 .with_rate_limiter(false)
                 .build();
