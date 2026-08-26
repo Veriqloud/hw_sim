@@ -205,43 +205,60 @@ out the detector's real `1 / dead_time` ceiling — 67 kcps at the shipped 15 µ
 Values below `1.0` slow the simulation down instead.
 
 **Choosing a value.** The binding limit is the stack, not the simulator's physics.
-Standalone, generation sustains ~8 Mcps on a modest 2-core box at the one-decoy
-operating point measured below — hundreds of times the count rate of a typical
-configuration — but that number says almost nothing about a stack run, because
-what binds a stack run is the per-batch IPC round trip and the node's
-postprocessing.
+Standalone, generation sustains several Mcps at a one-decoy operating point even
+on a modest box — orders of magnitude above the count rate of a typical
+configuration — but that says almost nothing about a stack run, because what
+binds a stack run is the per-batch IPC round trip and the node's postprocessing.
 
-Measured end to end on a 4-thread 2.3 GHz box (`hw_sim` + `gc` + `kms` + `node`,
-both players, one-decoy, 2e6 `clicks_per_round`, QBER 3.5%):
+Measured end to end on a 12-core / 24-thread Ryzen 9 5900X (`hw_sim` + `gc` +
+`kms` + `node`, both players, one-decoy, 1e7 `clicks_per_round`, a 43.0 kcps
+source rate and QBER 2.6%):
 
 | | count rate | vs real time |
 | --- | --- | --- |
-| ceiling | ~1.28 Mcps | 46x |
-| largest `speedup` still tracked exactly | ~1.23 Mcps | 44x |
+| node's key output keeps pace with acquisition | ~3.44 Mcps | 80x |
+| largest `speedup` still tracked exactly | ~4.30 Mcps | 100x |
+| ceiling | ~4.86 Mcps | 120x |
+
+**Two thresholds, and they are far apart.** That the rate limiter tracks the
+requested factor says only that the *simulator* is on schedule; the node can be
+falling behind underneath it. The simulator tracks exactly up to 100x, but there
+the node's key deliveries already run 20% slower than acquisition and the gap
+between a round's acquisition ending and its keys reaching the kms grows ~0.7 s
+per round. 80x is the highest factor at which key output holds the acquisition
+cadence over 18 rounds. Measure the delivery cadence, not just the round period,
+or the safe value comes out far too high.
 
 **The ceiling is a count rate, so it is not a speedup.** Divide it by the count
-rate your configuration actually produces: that rig runs at 27.9 kcps, hence 46x,
-but `hw_sim_config` at a 10 µs dead time (87 kcps) reaches only ~15x and
-`hw_sim_decoy_config` (73 kcps) ~17x on the same machine. A `speedup` that is safe
-for one operating point will overrun another. The shipped 15 µs dead time lowers
-both rates by about a third and raises those factors in proportion, to roughly
-22x and 26x.
+rate your configuration actually produces: the shipped decoy config runs at
+43.0 kcps, hence 80x, but `hw_sim_config` at a 10 µs dead time (87 kcps) reaches
+only ~40x and `hw_sim_decoy_config` at the same dead time (73 kcps) ~47x. A
+`speedup` that is safe for one operating point will overrun another. The shipped
+15 µs dead time lowers both rates by about a third and raises those factors in
+proportion.
 
-At the ceiling the node's postprocessing is what saturates — a 93% duty cycle,
-1.45 s per round of 2.0M counts. It is worth knowing where that ceiling has been
-before: the GC echo the simulator blocks on used to be read one 16-byte record per
-*click*, and that one syscall per detection, not any part of the physics or the
-postprocessing, capped the whole stack at 505 kcps (18x) until it was made a
-single bulk read.
+Postprocessing is what saturates. An uncontended round of 1e7 counts costs
+~2.5 s — sifting 0.2 s, Cascade 1.0 s, privacy amplification 1.2 s — so once
+acquisition is shorter than that, rounds overlap and run concurrently. That is
+sustainable for a while: at 80x the node holds ~2 rounds in flight on ~1.9
+cores, contention inflates each to ~5.7 s, and it still clears them at the rate
+they arrive. It breaks when the inflation outruns the added concurrency — at
+100x the node spreads to ~2.7 cores and the backlog grows instead. Core count is
+not the lever, with 24 threads available and fewer than three ever used; the
+per-round working set and single-core speed are.
+
+Privacy amplification is the term that varies, 1.0 s to 1.5 s between rounds of
+the same size even with the machine otherwise idle, because the transform size
+follows the final key length.
 
 Overrunning the consumer does *not* degrade gracefully: the simulator keeps
 producing, the FIFOs stay full, and the node stalls without producing key rather
 than simply running slower. So leave headroom rather than configuring the measured
 edge, and re-measure the pipeline after changing the operating point — a benchmark
 of `hw_sim` alone overstates the safe value by orders of magnitude. The shipped
-configs use `10.0`, which is under half the ~22x the shipped operating point
-allows on the rig above — but that is a measured ceiling for one machine, so
-re-check it on a slower box before trusting it.
+configs use `10.0`, an eighth of the 80x the shipped operating point sustains
+here — but that is one machine's measurement, so re-check it on a slower box
+before trusting it.
 
 Below the ceiling the rate limiter tracks the requested factor exactly. It
 schedules against the session start rather than per batch, so a transient stall
