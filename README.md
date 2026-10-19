@@ -25,6 +25,16 @@ The configuration files can be generated using the [QLine Auto Setup Tool](https
 
 This tool simplifies the setup and deployment of Alice (source) and Bob (detector) nodes by automatically generating all necessary configuration files and run scripts.
 
+Set the optional top-level `log_rotation` field in the JSON configuration to select
+the log file rotation frequency. For example, add `"log_rotation": "hourly"` to
+use a new file every hour.
+
+Accepted values are `minutely`, `hourly`, `daily` (the default when omitted), and
+`never` (no time-based rotation). With `hourly`, a new file is used at the start
+of each hour. Restart the simulator after changing this setting. Each startup
+still creates a new file with a unique ID. This setting does not limit file size
+or delete old log files. Use `--logs-location` to select the output directory.
+
 
 ### Example
 

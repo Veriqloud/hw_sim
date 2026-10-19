@@ -60,7 +60,11 @@ fn app_main() -> Result<(), Error> {
     let logfile_name = format!("simu_logs_{log_id}.log");
     let logfile_path_str = format!("{}/{}", args.logs_location, &logfile_name);
 
-    let logfile_appender = tracing_appender::rolling::daily(&args.logs_location, &logfile_name);
+    let logfile_appender = tracing_appender::rolling::RollingFileAppender::new(
+        CONFIG.get().unwrap().log_rotation.into(),
+        &args.logs_location,
+        &logfile_name,
+    );
     let stdout_level = log_level_filter
         .into_level()
         .unwrap_or(tracing::Level::INFO);

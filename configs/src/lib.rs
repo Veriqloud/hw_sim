@@ -14,6 +14,9 @@ pub struct Configuration {
     pub backend_config: backend::Configuration,
     pub ipc_config: ipc::Configuration,
     pub log_level: LogLevel,
+    /// Log file rotation frequency. Defaults to daily.
+    #[serde(default)]
+    pub log_rotation: LogRotation,
 }
 
 impl Configuration {
@@ -25,6 +28,27 @@ impl Configuration {
             std::fs::read_to_string(path.as_str()).context(errors::ReadConfigSnafu { path })?;
 
         serde_json::from_str(config_string.as_str()).context(errors::ParseConfigSnafu)
+    }
+}
+
+#[derive(Debug, Default, Deserialize, Serialize, PartialEq, Eq, Clone, Copy, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LogRotation {
+    Minutely,
+    Hourly,
+    #[default]
+    Daily,
+    Never,
+}
+
+impl From<LogRotation> for tracing_appender::rolling::Rotation {
+    fn from(value: LogRotation) -> Self {
+        match value {
+            LogRotation::Minutely => Self::MINUTELY,
+            LogRotation::Hourly => Self::HOURLY,
+            LogRotation::Daily => Self::DAILY,
+            LogRotation::Never => Self::NEVER,
+        }
     }
 }
 
@@ -74,6 +98,37 @@ mod tests {
         assert_eq!(config.backend_config, backend::Configuration::default());
 
         assert_eq!(config.log_level, LogLevel::default());
+        assert_eq!(config.log_rotation, LogRotation::Daily);
+    }
+
+    #[test]
+    fn missing_log_rotation_defaults_to_daily() {
+        let mut json = serde_json::to_value(Configuration::default()).unwrap();
+        json.as_object_mut().unwrap().remove("log_rotation");
+
+        let config = Configuration::try_from(json.to_string()).unwrap();
+
+        assert_eq!(config.log_rotation, LogRotation::Daily);
+    }
+
+    #[test]
+    fn hourly_log_rotation_can_be_configured() {
+        let mut json = serde_json::to_value(Configuration::default()).unwrap();
+        json["log_rotation"] = serde_json::json!("hourly");
+
+        let config = Configuration::try_from(json.to_string()).unwrap();
+
+        assert_eq!(config.log_rotation, LogRotation::Hourly);
+    }
+
+    #[test]
+    fn invalid_log_rotation_is_rejected() {
+        let mut json = serde_json::to_value(Configuration::default()).unwrap();
+        json["log_rotation"] = serde_json::json!("houry");
+
+        let error = Configuration::try_from(json.to_string()).unwrap_err();
+
+        assert!(error.to_string().contains("houry"));
     }
 
     #[test]

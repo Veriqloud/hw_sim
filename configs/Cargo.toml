@@ -9,5 +9,6 @@ serde_json = { workspace = true }
 snafu = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+tracing-appender = { workspace = true }
 nix = { workspace = true }
 schemars = { workspace = true }
