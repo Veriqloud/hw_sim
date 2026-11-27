@@ -12,7 +12,7 @@ use crate::{
     hardware::{
         Hardware, builder::HardwareBuilder, modes::SimulatorMode, modulator_state::ModulatorState,
     },
-    simulation::Simulator,
+    simulation::{Simulator, detector_rng_for},
 }; // Keep SimulatorMode
 
 pub struct SimulatorBuilder {
@@ -71,7 +71,8 @@ impl SimulatorBuilder {
             simulator_mode: self.mode,
             rng: self.rng.to_owned(),
             qber_oscillation_rng: Pcg64Mcg::seed_from_u64(self.seed),
-            detector_rng: Pcg64Mcg::seed_from_u64(self.seed),
+            detector_rng: detector_rng_for(self.seed),
+            seed: self.seed,
             eta: self.eta,
             qb_err: self.qb_err.to_owned(),
             now: self.now,
@@ -245,7 +246,7 @@ pub mod tests {
         hardware::{
             builder::HardwareBuilder, modes::SimulatorMode, modulator_state::ModulatorState,
         },
-        simulation::{Simulator, builder::SimulatorBuilder},
+        simulation::{Simulator, builder::SimulatorBuilder, detector_rng_for},
     };
 
     use configs::backend::{DEFAULT_SOFTWARE_FILTER, QberConfig, SourceSettingOffset};
@@ -281,7 +282,8 @@ pub mod tests {
                 simulator_mode: SimulatorMode::Detector,
                 rng: Pcg64Mcg::seed_from_u64(5),
                 qber_oscillation_rng: Pcg64Mcg::seed_from_u64(5),
-                detector_rng: Pcg64Mcg::seed_from_u64(5),
+                detector_rng: detector_rng_for(5),
+                seed: 5,
                 eta: 13.,
                 qb_err: QberConfig::Fixed { value: 42. },
                 now,

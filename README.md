@@ -276,6 +276,17 @@ To run the simu_controller for Alice :
 cargo run --bin simu_controller -- --config-path ~/.config/qline/alice/hw_sim_config.json alice 1000
 ```
 
+## Random Streams and Sessions
+
+Alice's and Bob's simulators are correlated only through the configured `seed`. At every session
+start, each simulator adds one to its session seed and restarts its random streams from it. A new
+session therefore does not replay the previous one, even if one side generated more batches before
+it stopped.
+
+Both simulators must see the same number of session starts. If only one of them restarts, or misses
+a start, the results are no longer correlated (QBER around 50%) and no error is reported. Restart
+both simulators to recover. Restarting them also replays the sequence from the configured seed.
+
 ## Simulating QKD Attacks
 
 The simulator includes a built-in feature to simulate an attack on the quantum channel. When active, this mode forces the Quantum Bit Error Rate (QBER) to **50%**, rendering the key exchange insecure.
