@@ -297,11 +297,7 @@ impl<'config> HardwareSessionSupervisor<'config> {
                 return Err(error);
             }
         };
-        tracing::info!(
-            "Generation paused at {} events ({} pulses per batch).",
-            progress.event_count,
-            progress.batch_pulse_count
-        );
+        tracing::info!("Generation paused after {} batches.", progress.batch_count);
         paused_reply
             .send(Ok(progress))
             .map_err(|error| RecalibrationError::Coordination {

@@ -8,13 +8,28 @@
     ],
     "source_setting_offset": "quarter_turn",
     "seed": 42,
-    "eta": 0.1,
-    "qberr": 0.05,
-    "pulse_distance": 1e-8,
+    "eta": 0.01,
+    "qberr": 0.02,
+    "pulse_distance": 1.25e-08,
+    "dead_time": 1.5e-05,
+    "dark_count_probability": 1.25e-06,
+    "afterpulse": [
+      {
+        "tau": 3.5183e-06,
+        "p_ap": 1.2543
+      },
+      {
+        "tau": 1.73944e-05,
+        "p_ap": 0.30703
+      }
+    ],
+    "software_filter": 0.25,
+    "speedup": 10.0,
+    "source_key_basis_probability": 0.9,
     "decoy_states": {
-      "mu1": 0.5,
-      "mu2": 0.1,
-      "p1": 0.7
+      "mu1": 0.23,
+      "mu2": 0.076,
+      "p1": 0.55
     }
   },
   "ipc_config": {

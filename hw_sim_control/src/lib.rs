@@ -120,25 +120,10 @@ pub fn recalibrate_pair(
 
     let alice_progress = response_progress("Alice", alice_paused)?;
     let bob_progress = response_progress("Bob", bob_paused)?;
-    if alice_progress.batch_pulse_count == 0
-        || alice_progress.batch_pulse_count != bob_progress.batch_pulse_count
-    {
-        return Err(protocol_error(format!(
-            "incompatible batch pulse counts: Alice={}, Bob={}",
-            alice_progress.batch_pulse_count, bob_progress.batch_pulse_count
-        )));
-    }
-
-    let event_difference = alice_progress
-        .event_count
-        .abs_diff(bob_progress.event_count);
-    if event_difference % alice_progress.batch_pulse_count != 0 {
-        return Err(protocol_error(format!(
-            "generation progress differs by {event_difference} events, which is not a whole number of batches"
-        )));
-    }
-    let missing_batches = event_difference / alice_progress.batch_pulse_count;
-    let (alice_discard, bob_discard) = if alice_progress.event_count < bob_progress.event_count {
+    let missing_batches = alice_progress
+        .batch_count
+        .abs_diff(bob_progress.batch_count);
+    let (alice_discard, bob_discard) = if alice_progress.batch_count < bob_progress.batch_count {
         (missing_batches, 0)
     } else {
         (0, missing_batches)
@@ -340,20 +325,10 @@ mod tests {
     fn recalibration_discards_only_the_lagging_simulator_batches() {
         let alice_path = socket_path("alice-recalibration");
         let bob_path = socket_path("bob-recalibration");
-        let alice = spawn_recalibration_server(
-            alice_path.clone(),
-            GenerationProgress {
-                event_count: 20,
-                batch_pulse_count: 10,
-            },
-        );
-        let bob = spawn_recalibration_server(
-            bob_path.clone(),
-            GenerationProgress {
-                event_count: 50,
-                batch_pulse_count: 10,
-            },
-        );
+        let alice =
+            spawn_recalibration_server(alice_path.clone(), GenerationProgress { batch_count: 2 });
+        let bob =
+            spawn_recalibration_server(bob_path.clone(), GenerationProgress { batch_count: 5 });
 
         recalibrate_pair(&alice_path, &bob_path, 200).unwrap();
 

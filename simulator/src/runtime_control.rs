@@ -384,10 +384,7 @@ mod tests {
             assert_eq!(second.status, "error");
             assert!(pause_in_progress.load(Ordering::SeqCst));
 
-            let progress = GenerationProgress {
-                event_count: 100,
-                batch_pulse_count: 10,
-            };
+            let progress = GenerationProgress { batch_count: 10 };
             reply_to.send(Ok(progress)).unwrap();
             assert_eq!(first.join().unwrap().progress, Some(progress));
         });
