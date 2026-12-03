@@ -50,6 +50,10 @@ To run the simu_controller for Alice :
 cargo run --bin simu_controller -- --config-path ~/.config/qline/alice/hw_sim_config.json alice 1000
 ```
 
+## Random Streams and Sessions
+
+Alice's and Bob's simulators are correlated only through the configured `seed`. At every session start, each simulator adds one to its session seed and restarts its random streams from it. 
+
 ## Simulating QKD Attacks
 
 The simulator includes a built-in feature to simulate an attack on the quantum channel. When active, this mode forces the Quantum Bit Error Rate (QBER) to **50%**, rendering the key exchange insecure.

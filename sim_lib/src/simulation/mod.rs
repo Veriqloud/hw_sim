@@ -1,5 +1,5 @@
 use configs::backend::{DecoyStatesConfig, QberConfig, SourceSettingOffset};
-use rand::RngExt;
+use rand::{RngExt, SeedableRng};
 use rand_pcg::Pcg64Mcg;
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,8 @@ pub struct Simulator {
     pub qb_err: QberConfig,
     pub(crate) rng: Pcg64Mcg,
     pub(crate) qber_oscillation_rng: Pcg64Mcg,
+    /// Seed of the current session. Advances by one at every session start.
+    pub(crate) seed: u64,
     pub simulator_mode: SimulatorMode,
     pub(crate) time_of_start: Option<Instant>,
     pub(crate) last_event_count: u64,
@@ -254,13 +256,23 @@ impl Simulator {
     }
 
     /// Initializes the simulator state for starting a generation sequence.
-    /// Resets counters and sets the modulator state without restarting the random streams.
+    /// Resets counters, sets the modulator state and moves every random stream to
+    /// the next session seed.
+    ///
+    /// One side may have generated more batches than the other when the previous
+    /// session ended, so the streams are not carried over. Alice and Bob stay
+    /// correlated as long as both have started the same number of sessions.
     pub fn initialize_session(&mut self) -> Result<(), SimulationError> {
         tracing::info!("Simulator: Start session command received. Initializing for generation.");
         self.time_of_start = Some(Instant::now());
         self.modulator_state = ModulatorState::Random; // Ready to generate
         self.reset_time(); // Reset self.now for internal time calculations if any
         self.last_event_count = 0; // Reset event counter for the new session
+        // Advance rather than reuse the seed, so a new session never replays the
+        // previous one.
+        self.seed = self.seed.wrapping_add(1);
+        self.rng = Pcg64Mcg::seed_from_u64(self.seed);
+        self.qber_oscillation_rng = Pcg64Mcg::seed_from_u64(self.seed);
         Ok(())
     }
 
@@ -349,7 +361,7 @@ mod tests {
     use rand_pcg::Pcg64Mcg;
 
     #[test]
-    fn session_restart_preserves_rng_state() {
+    fn session_restart_resynchronizes_unequal_streams_without_replay() {
         let make_simulator = || {
             SimulatorBuilder::new()
                 .with_angles(vec![0, 32, 64, 96])
@@ -359,23 +371,28 @@ mod tests {
                     min: 0.01,
                     max: 0.10,
                 })
+                .with_rate_limiter(false)
                 .build()
         };
-        let mut restarted = make_simulator();
-        let mut uninterrupted = make_simulator();
+        let mut alice = make_simulator();
+        let mut bob = make_simulator();
 
-        restarted.initialize_session().unwrap();
-        uninterrupted.initialize_session().unwrap();
-        let first_batch = restarted.generate_correlation_batch().unwrap();
-        let expected_first_batch = uninterrupted.generate_correlation_batch().unwrap();
-        assert_eq!(first_batch, expected_first_batch);
+        alice.initialize_session().unwrap();
+        bob.initialize_session().unwrap();
+        let first_batch = alice.generate_correlation_batch().unwrap();
+        assert_eq!(first_batch, bob.generate_correlation_batch().unwrap());
+        // Bob runs ahead before the session stops.
+        for _ in 0..5 {
+            bob.generate_batch().unwrap();
+        }
 
-        restarted.setup_session_end().unwrap();
-        restarted.initialize_session().unwrap();
-        let second_batch = restarted.generate_correlation_batch().unwrap();
-        let expected_second_batch = uninterrupted.generate_correlation_batch().unwrap();
+        for simulator in [&mut alice, &mut bob] {
+            simulator.setup_session_end().unwrap();
+            simulator.initialize_session().unwrap();
+        }
+        let second_batch = alice.generate_correlation_batch().unwrap();
 
-        assert_eq!(second_batch, expected_second_batch);
+        assert_eq!(second_batch, bob.generate_correlation_batch().unwrap());
         assert_ne!(
             first_batch.alice_state_index, second_batch.alice_state_index,
             "A session restart must not replay the first random batch"
