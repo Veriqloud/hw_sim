@@ -120,9 +120,6 @@ The applications in [applications_on_qline](https://github.com/Veriqloud/applica
 (quantum digital signatures, oblivious transfer, quantum tokens) run on top of the same `hw_sim` + `gc`
 stack, with the same `config_files/`. They do not need `qber`.
 
-Use the `detector_feature` branch of `hw_sim` if you want more detector effects (dead time, dark
-counts, afterpulsing, software filter): `git clone --branch detector_feature https://github.com/Veriqloud/hw_sim.git`.
-
 Clone `hw_sim`, `kiwi_hw_control` and `applications_on_qline` side by side and build `hw_sim` and `gc`
 as above. From their parent directory, start the four simulation processes, each in its own terminal and in this order:
 
