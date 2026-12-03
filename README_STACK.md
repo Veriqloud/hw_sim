@@ -15,11 +15,6 @@ The goal of this guide is to show you how to run the simulator (`hw_sim` + `gc`)
 
 ## 1. Prerequisites
 
-For running with Docker (recommended):
-- **Docker**: Ensure you have a recent version of Docker installed.
-- **Docker Compose**: The `compose` plugin for Docker is required.
-
-For running manually (for development):
 - **Rust Toolchain**: Ensure you have Rust and Cargo installed (`rustup.rs`).
 - **Git**: Required for cloning the repositories.
 - **Build Tools**: A C compiler and build tools (`build-essential` on Debian/Ubuntu).
@@ -42,7 +37,7 @@ config_files/
     └── qber_config.json
 ```
 
-These files are set up for baseline local communication using FIFOs and sockets in the `/tmp` directory and are ready to be used with the provided `docker-compose.yml`. They do not currently declare the recalibration handshake paths described below.
+These files are set up for baseline local communication using FIFOs and sockets in the `/tmp` directory and are ready to be used as they are. They do not currently declare the recalibration handshake paths described below.
 
 ### Runtime recalibration paths
 
@@ -55,29 +50,11 @@ Recalibration uses two local files for each player. Their paths must agree betwe
 
 Alice and Bob must use different paths when they share one filesystem. Recommended local paths are `/tmp/qkd_ready_alice` and `/tmp/node_idle_alice` for Alice, and `/tmp/qkd_ready_bob` and `/tmp/node_idle_bob` for Bob. Reusing `/tmp/qkd_ready` for both independent simulator processes is unsafe because either process could recreate it before the other has completed its recalibration.
 
-When the players run on separate machines or in containers with separate `/tmp` filesystems, they may use identical local path names. Each consuming node must set `support_recalibration` to `true`, and a simulated pair must receive the `pause` command on both `hw_sim` control sockets.
+When the players run on separate machines, they may use identical local path names. Each consuming node must set `support_recalibration` to `true`, and a simulated pair must receive the `pause` command on both `hw_sim` control sockets.
 
 ## 3. Running the Stack
 
-### Using Docker Compose (Recommended)
-
-The easiest way to run the full simulation stack is with Docker Compose. This will build the necessary container images and run all services with the correct configuration.
-
-To start the stack, run:
-```bash
-docker compose up
-```
-
-You will see logs from all the services (`hw_sim`, `gc`, and `qber` for both Alice and Bob).
-
-To stop the services and remove the containers, press `Ctrl+C` and then run:
-```bash
-docker compose down
-```
-
-### Running Manually (for Development)
-
-If you prefer to run the components manually for development or debugging, you can build and run them directly using Cargo.
+Build and run the components directly using Cargo.
 
 **1. Build the Binaries**
 ```bash
@@ -127,7 +104,7 @@ cd kiwi_hw_control/qber && cargo run --bin alice -- -c ../../hw_sim/config_files
 
 ### Simulating an attack
 
-With the stack running (manually or with Docker Compose), you can force the QBER to 50% from the `hw_sim` directory:
+With the stack running, you can force the QBER to 50% from the `hw_sim` directory:
 
 ```bash
 cd hw_sim
@@ -135,7 +112,7 @@ cargo run -p hw_sim_control -- start_attack   # qber printed by qber_alice jumps
 cargo run -p hw_sim_control -- stop_attack    # qber goes back to ~5%
 ```
 
-This uses the default control sockets in `/tmp`, so it targets the manual setup. With Docker Compose, the sockets live in per-player volumes and `hw_sim_control` is not included in the image (not tested).
+This uses the default control sockets in `/tmp`, and works when both simulators run on the same machine.
 
 ### Running the open-source applications
 
@@ -196,28 +173,14 @@ at the `hw_sim_config.json`.
 
 Here’s how to integrate your own application, which we'll call `my_app`.
 
-### 1. Create a Dockerfile for Your Application
+### 1. Run the Stack
 
-The simplest approach is to copy `Dockerfile.qber` and modify it to build your application's binaries.
+Start `hw_sim` and `gc` for Alice and Bob exactly as in section 3 (the four first commands). Your application then replaces `qber`.
 
+### 2. Connect Your Application
 
-### 2. Update Docker Compose
-
-Modify `docker-compose.yml` to build and run your application instead of `qber`. You'll need to update the `qber_alice` and `qber_bob` services.
-
-1.  Change the `build` context to use your new `Dockerfile.my_app`.
-2.  Update the `command` to execute your application's binaries.
-3.  If your application uses different configuration file names, update the `volumes` to mount the correct files.
-
+Your application reads the FIFOs and sockets listed in the configuration files (for example `angle_file_path` and `command_socket_path` in `qber_config.json`) and starts or stops the data stream through `gc` Alice's command socket.
 
 ### 3. Add Configuration Files
 
 Place the configuration files for your application (e.g., `my_app_config.json`) in the `config_files/alice` and `config_files/bob` directories.
-
-### 4. Run the New Stack
-
-With the changes in place, you can run the entire stack, now with your custom application, using the same Docker Compose command:
-
-```bash
-docker compose up --build
-```
