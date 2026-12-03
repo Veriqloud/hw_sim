@@ -137,6 +137,56 @@ cargo run -p hw_sim_control -- stop_attack    # qber goes back to ~5%
 
 This uses the default control sockets in `/tmp`, so it targets the manual setup. With Docker Compose, the sockets live in per-player volumes and `hw_sim_control` is not included in the image (not tested).
 
+### Running the open-source applications
+
+The applications in [applications_on_qline](https://github.com/Veriqloud/applications_on_qline)
+(quantum digital signatures, oblivious transfer, quantum tokens) run on top of the same `hw_sim` + `gc`
+stack, with the same `config_files/`. They do not need `qber`.
+
+Use the `detector_feature` branch of `hw_sim` if you want more detector effects (dead time, dark
+counts, afterpulsing, software filter): `git clone --branch detector_feature https://github.com/Veriqloud/hw_sim.git`.
+
+Clone `hw_sim`, `kiwi_hw_control` and `applications_on_qline` side by side and build `hw_sim` and `gc`
+as above. From their parent directory, start the four simulation processes, each in its own terminal and in this order:
+
+```bash
+hw_sim/target/release/simulator --config-path hw_sim/config_files/bob/hw_sim_config.json
+hw_sim/target/release/simulator --config-path hw_sim/config_files/alice/hw_sim_config.json
+kiwi_hw_control/gc/target/release/bob -c hw_sim/config_files/bob/gc_config.json
+kiwi_hw_control/gc/target/release/alice -c hw_sim/config_files/alice/gc_config.json
+```
+
+Install the Python dependencies once (the applications also need Python 3):
+
+```bash
+python3 -m venv venv && . venv/bin/activate
+pip install numpy scipy pandas galois ldpc
+```
+
+Then follow the README of the application (run from its own folder):
+
+```bash
+cd applications_on_qline/Q_digital_signatures
+python3 -m block_based_QDS.Charlie   # terminal 5
+python3 -m block_based_QDS.Bob       # terminal 6
+python3 -m block_based_QDS.Alice     # terminal 7
+
+cd applications_on_qline/Q_oblivious_transfer
+python server_run.py -m hwsim -n 125 -b 32768   # terminal 5
+python client_run.py -m hwsim -n 125 -b 32768   # terminal 6
+```
+
+`start_attack` / `stop_attack` (see above) make the applications abort, as expected.
+
+The quantum token application (`Qtoken_Qline`) has the socket path `/tmp/gc_startstop` hardcoded.
+Make it point to Alice's `gc` socket, and lower the detection threshold, which the simulator's
+timing cannot meet:
+
+```bash
+ln -sf /tmp/gc_alice_command.socket /tmp/gc_startstop
+python run_bob_agent.py --M 2 --pid 00 --gamma-det 1e-9   # same for 01, 10, 11
+```
+
 ## 4. Using Your Own Application
 
 The stack is designed to be modular, allowing you to replace the example `qber` application with your own custom application to process data from the simulated hardware.
