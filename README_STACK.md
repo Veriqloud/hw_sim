@@ -83,47 +83,59 @@ If you prefer to run the components manually for development or debugging, you c
 ```bash
 # Clone and build hw_sim
 git clone --branch master https://github.com/Veriqloud/hw_sim.git
-cd hw_sim && cargo build --release && cd ..
+(cd hw_sim && cargo build --release)
 
 # Clone and build gc and qber
 git clone --branch master https://github.com/Veriqloud/kiwi_hw_control.git
-cd kiwi_hw_control/gc && cargo build --release && cd ..
-cd qber && cargo build --release && cd ../..
+(cd kiwi_hw_control/gc && cargo build --release)
+(cd kiwi_hw_control/qber && cargo build --release)
 ```
 
 **2. Run the Services**
 
-You will need to open multiple terminal windows to run each component. Make sure to replace the placeholder paths with the actual paths to the configuration files in the `config_files` directory.
+You will need to open multiple terminal windows to run each component. The commands below assume `hw_sim` and `kiwi_hw_control` are cloned side by side in the same parent directory, and that every command is started from that parent directory.
 
 *In terminal 1 (hw_sim Alice):*
 ```bash
-cd hw_sim && cargo run --bin simulator -- --config-path ../config_files/alice/hw_sim_config.json
+cd hw_sim && cargo run --bin simulator -- --config-path ./config_files/alice/hw_sim_config.json
 ```
 
 *In terminal 2 (hw_sim Bob):*
 ```bash
-cd hw_sim && cargo run --bin simulator -- --config-path ../config_files/bob/hw_sim_config.json
+cd hw_sim && cargo run --bin simulator -- --config-path ./config_files/bob/hw_sim_config.json
 ```
 
 *In terminal 3 (gc Alice):*
 ```bash
-cd kiwi_hw_control/gc && cargo run --bin alice -- -c ../../config_files/alice/gc_config.json
+cd kiwi_hw_control/gc && cargo run --bin alice -- -c ../../hw_sim/config_files/alice/gc_config.json
 ```
 
 *In terminal 4 (gc Bob):*
 ```bash
-cd kiwi_hw_control/gc && cargo run --bin bob -- -c ../../config_files/bob/gc_config.json
+cd kiwi_hw_control/gc && cargo run --bin bob -- -c ../../hw_sim/config_files/bob/gc_config.json
 ```
 
 *In terminal 5 (qber Bob):*
 ```bash
-cd kiwi_hw_control/qber && cargo run --bin bob -- -c ../../config_files/bob/qber_config.json
+cd kiwi_hw_control/qber && cargo run --bin bob -- -c ../../hw_sim/config_files/bob/qber_config.json
 ```
 
 *In terminal 6 (qber Alice):*
 ```bash
-cd kiwi_hw_control/qber && cargo run --bin alice -- -c ../../config_files/alice/qber_config.json 6400
+cd kiwi_hw_control/qber && cargo run --bin alice -- -c ../../hw_sim/config_files/alice/qber_config.json 6400
 ```
+
+### Simulating an attack
+
+With the stack running (manually or with Docker Compose), you can force the QBER to 50% from the `hw_sim` directory:
+
+```bash
+cd hw_sim
+cargo run -p hw_sim_control -- start_attack   # qber printed by qber_alice jumps from ~5% to ~50%
+cargo run -p hw_sim_control -- stop_attack    # qber goes back to ~5%
+```
+
+This uses the default control sockets in `/tmp`, so it targets the manual setup. With Docker Compose, the sockets live in per-player volumes and `hw_sim_control` is not included in the image (not tested).
 
 ## 4. Using Your Own Application
 
