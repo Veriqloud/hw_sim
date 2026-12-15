@@ -288,7 +288,7 @@ mod tests {
         let bob_path = socket_path("bob");
         let alice = spawn_server(alice_path.clone(), ok_response());
         let bob = spawn_server(bob_path.clone(), ok_response());
-        let command = CommandRequest::StartAttack;
+        let command = CommandRequest::StartAttack { qber: None };
 
         send_command_to_pair(&alice_path, &bob_path, &command).unwrap();
 
@@ -309,7 +309,7 @@ mod tests {
             },
         );
         let bob = spawn_server(bob_path.clone(), ok_response());
-        let command = CommandRequest::StartAttack;
+        let command = CommandRequest::StartAttack { qber: None };
 
         let error = send_command_to_pair(&alice_path, &bob_path, &command).unwrap_err();
 

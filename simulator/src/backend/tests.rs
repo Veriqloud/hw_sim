@@ -821,7 +821,7 @@ fn test_qkd_attack_signal_flow() {
     assert_eq!(results_normal, results_control);
 
     // 2. Activate the attack while the session is running.
-    sim_handle.start_attack().unwrap();
+    sim_handle.start_attack(0.5).unwrap();
     let batch_attack = sim_handle.generate_qkd_batch().unwrap();
     let batch_attack_control = control_handle.generate_qkd_batch().unwrap();
     let gcr_attack = batch_attack.to_gcr_batch(sim_handle.use_gcr_padding);

@@ -63,9 +63,9 @@ impl Actor {
                     tracing::error!("SimulatorActor: Failed to send SetAngles reply: {}", e);
                 }
             }
-            ActorMessage::StartAttack { reply_to } => {
+            ActorMessage::StartAttack { qber, reply_to } => {
                 tracing::debug!("SimulatorActor: Processing StartAttack");
-                self.simulator.start_attack();
+                self.simulator.start_attack(qber);
                 if let Err(e) = reply_to.send(Ok(())) {
                     tracing::error!("SimulatorActor: Failed to send StartAttack reply: {}", e);
                 }
@@ -103,6 +103,7 @@ pub enum ActorMessage {
         reply_to: Sender<Result<(), SimulationError>>,
     },
     StartAttack {
+        qber: f64,
         reply_to: Sender<Result<(), SimulationError>>,
     },
     StopAttack {
@@ -188,10 +189,16 @@ impl ActorHandle {
         .map_err(|e| Error::Simulation { source: e })
     }
 
-    pub fn start_attack(&self) -> Result<(), Error> {
+    pub fn start_attack(&self, qber: f64) -> Result<(), Error> {
         let (send, recv) = mpsc::channel();
-        self.call(ActorMessage::StartAttack { reply_to: send }, recv)?
-            .map_err(|e| Error::Simulation { source: e })
+        self.call(
+            ActorMessage::StartAttack {
+                qber,
+                reply_to: send,
+            },
+            recv,
+        )?
+        .map_err(|e| Error::Simulation { source: e })
     }
 
     pub fn stop_attack(&self) -> Result<(), Error> {

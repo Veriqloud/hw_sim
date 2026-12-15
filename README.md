@@ -289,7 +289,7 @@ both simulators to recover. Restarting them also replays the sequence from the c
 
 ## Simulating QKD Attacks
 
-The simulator includes a built-in feature to simulate an attack on the quantum channel. When active, this mode forces the Quantum Bit Error Rate (QBER) to **50%**, rendering the key exchange insecure.
+The simulator includes a built-in feature to simulate an attack on the quantum channel. When active, this mode forces the Quantum Bit Error Rate (QBER) to **50%** by default, or to the value given with `--qber` (e.g. `start_attack --qber 0.2`; JSON: `{"command":"start_attack","qber":0.2}`), rendering the key exchange insecure.
 
 This feature is controlled through the simulator runtime control socket.
 
