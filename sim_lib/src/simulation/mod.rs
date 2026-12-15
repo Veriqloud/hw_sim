@@ -42,7 +42,7 @@ pub struct Simulator {
     pub(crate) last_event_count: u64,
     pub(crate) use_gcr_padding: bool,
     pub rate_limiting_enabled: bool,
-    pub is_under_attack: bool,
+    pub attack_qber: Option<f64>,
     /// Decoy-state parameters. None means decoy mode is disabled.
     pub decoy_states: Option<DecoyStatesConfig>,
 }
@@ -109,13 +109,13 @@ impl Simulator {
         })
     }
 
-    pub fn start_attack(&mut self) {
-        self.is_under_attack = true;
-        tracing::warn!("QKD Attack started: QBER forced to 50%");
+    pub fn start_attack(&mut self, qber: f64) {
+        self.attack_qber = Some(qber);
+        tracing::warn!("QKD Attack started: QBER forced to {}", qber);
     }
 
     pub fn stop_attack(&mut self) {
-        self.is_under_attack = false;
+        self.attack_qber = None;
         tracing::info!("QKD Attack stopped: returning to configured QBER");
     }
 
@@ -146,8 +146,8 @@ impl Simulator {
         // --- QBER Oscillation (using dedicated RNG) ---
         // We use a separate RNG so that changing QBER parameters doesn't
         // desynchronize the main RNG sequence used for angles and measurement results.
-        let current_qb_err = if self.is_under_attack {
-            0.5
+        let current_qb_err = if let Some(qber) = self.attack_qber {
+            qber
         } else {
             match &self.qb_err {
                 QberConfig::Fixed { value } => *value,
@@ -534,7 +534,7 @@ mod tests {
 
         sim.initialize_session().unwrap();
         control.initialize_session().unwrap();
-        sim.start_attack();
+        sim.start_attack(0.5);
         let results_attack = sim.generate_correlation_batch().unwrap().results;
         let results_control = control.generate_correlation_batch().unwrap().results;
 
@@ -555,8 +555,8 @@ mod tests {
             calculated_qber
         );
 
-        assert!(sim.is_under_attack);
+        assert!(sim.attack_qber.is_some());
         sim.stop_attack();
-        assert!(!sim.is_under_attack);
+        assert!(sim.attack_qber.is_none());
     }
 }

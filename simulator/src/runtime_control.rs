@@ -56,13 +56,20 @@ pub enum RuntimeCommand {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum CommandRequest {
-    StartAttack,
+    StartAttack {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        qber: Option<f64>,
+    },
     StopAttack,
-    Pause { duration_ms: u64 },
-    Synchronize { batches_to_discard: u64 },
+    Pause {
+        duration_ms: u64,
+    },
+    Synchronize {
+        batches_to_discard: u64,
+    },
     Resume,
 }
 
@@ -162,10 +169,16 @@ fn handle_line(
     pause_in_progress: &AtomicBool,
 ) -> CommandResponse {
     match serde_json::from_str::<CommandRequest>(line) {
-        Ok(CommandRequest::StartAttack) => match simulator_handle.start_attack() {
-            Ok(()) => CommandResponse::ok(),
-            Err(e) => CommandResponse::error(format!("start_attack failed: {}", e)),
-        },
+        Ok(CommandRequest::StartAttack { qber }) => {
+            let qber = qber.unwrap_or(0.5);
+            if !(0.0..=0.5).contains(&qber) {
+                return CommandResponse::error(format!("qber must be in [0, 0.5], got {qber}"));
+            }
+            match simulator_handle.start_attack(qber) {
+                Ok(()) => CommandResponse::ok(),
+                Err(e) => CommandResponse::error(format!("start_attack failed: {}", e)),
+            }
+        }
         Ok(CommandRequest::StopAttack) => match simulator_handle.stop_attack() {
             Ok(()) => CommandResponse::ok(),
             Err(e) => CommandResponse::error(format!("stop_attack failed: {}", e)),
@@ -317,7 +330,7 @@ mod tests {
     fn parses_attack_commands() {
         assert!(matches!(
             serde_json::from_str::<CommandRequest>(r#"{"command":"start_attack"}"#).unwrap(),
-            CommandRequest::StartAttack
+            CommandRequest::StartAttack { qber: None }
         ));
         assert!(matches!(
             serde_json::from_str::<CommandRequest>(r#"{"command":"stop_attack"}"#).unwrap(),
@@ -328,7 +341,7 @@ mod tests {
     #[test]
     fn control_messages_keep_their_wire_format() {
         assert_eq!(
-            serde_json::to_string(&CommandRequest::StartAttack).unwrap(),
+            serde_json::to_string(&CommandRequest::StartAttack { qber: None }).unwrap(),
             r#"{"command":"start_attack"}"#
         );
         assert_eq!(

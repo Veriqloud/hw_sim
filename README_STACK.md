@@ -112,6 +112,8 @@ cargo run -p hw_sim_control -- start_attack   # qber printed by qber_alice jumps
 cargo run -p hw_sim_control -- stop_attack    # qber goes back to ~5%
 ```
 
+Add `--qber <value>` (between 0 and 0.5) to `start_attack` to force a different QBER, e.g. `start_attack --qber 0.2` for ~20%.
+
 This uses the default control sockets in `/tmp`, and works when both simulators run on the same machine.
 
 ### Running the open-source applications
