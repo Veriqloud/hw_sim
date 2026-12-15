@@ -16,6 +16,8 @@ struct Cli {
 #[command(rename_all = "snake_case")]
 enum Command {
     StartAttack {
+        #[arg(long, help = "QBER to force during the attack (default 0.5)")]
+        qber: Option<f64>,
         #[command(flatten)]
         sockets: SocketOptions,
     },
@@ -41,10 +43,10 @@ struct SocketOptions {
 
 fn main() -> ExitCode {
     let result = match Cli::parse().command {
-        Command::StartAttack { sockets } => send_command_to_pair(
+        Command::StartAttack { qber, sockets } => send_command_to_pair(
             &sockets.alice_socket,
             &sockets.bob_socket,
-            &CommandRequest::StartAttack,
+            &CommandRequest::StartAttack { qber },
         ),
         Command::StopAttack { sockets } => send_command_to_pair(
             &sockets.alice_socket,
