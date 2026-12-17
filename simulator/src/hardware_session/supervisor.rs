@@ -144,7 +144,8 @@ impl<'config> HardwareSessionSupervisor<'config> {
                 Ok(SessionExit::PeerDisconnected) => {
                     drop(session_runner);
                     tracing::info!("Hardware session peer for {} disconnected.", role);
-                    fifo_paths_state = FifoPathsState::ResetRequired;
+                    // Keep the FIFOs: a peer may already have opened them for the next session.
+                    fifo_paths_state = FifoPathsState::ReadyForOpen;
                 }
                 Err(error) => {
                     drop(session_runner);
